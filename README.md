@@ -94,6 +94,31 @@ Drop a JSON file in `issues/` whose name is *not* an issue key (e.g. `issues/new
 4. Every write is read back; a field that did not take effect is reported as a warning.
 5. `JIRASYNC_READ_ONLY=1` makes the backend refuse every write (useful for demos and CI).
 
+## Search (find related tickets for a statement of work)
+
+```sh
+jirasync index [--docs DIR]...          # incremental (content hash); index lives at $XDG_STATE_HOME/jirasync/<hash>/search.db
+jirasync search "free text or a whole paragraph" [--limit 10] [--json]
+jirasync search - < sow.txt             # query from stdin
+```
+
+Single binary, no daemon/server/Python. Default build: SQLite FTS5 (bundled) with BM25 over one row per issue
+(key, summary, labels, epic `KEY: summary`, status, description and comments flattened from ADF). Summary and key
+outweigh body (weights 10/8 vs 1). Query text is tokenized into quoted, OR-ed, porter-stemmed terms with stopwords
+dropped, so operators, quotes, colons and `CAP-123` cannot break FTS5 syntax (a key also matches as a phrase).
+`--docs DIR` also indexes markdown (recursive, skips `*.comments.md`) chunked by heading; hits carry `kind` = `issue` or `doc`.
+`--json` emits `[{kind, key_or_path, title, score, status, epic, snippet, url}]`; issue `url` is `https://<site>/browse/KEY`
+from the config `site` (null when unset). Scores are only comparable within one query. Issues and doc chunks share one BM25 corpus.
+
+Optional semantic mode: `cargo build --release --features embeddings` (fastembed / ONNX Runtime in-process,
+`bge-small-en-v1.5` quantized). `index` then also stores vectors (f32 blobs in the same SQLite file) and `search`
+fuses BM25 and brute-force cosine by reciprocal rank fusion (k=60). `--no-embed` skips it on either command.
+The model downloads once to `$XDG_CACHE_HOME/jirasync/models` (default `~/.cache/jirasync/models`).
+Measured on an Apple-silicon Mac with the 500-row fixture (456 issues + 44 doc chunks): model cache 64 MB
+(66 MB `model_optimized.onnx`); cold first `index` (download + embed) 2m52s; warm full re-embed 200s (CPU, about 0.4 s/row);
+unchanged re-index 1s; BM25-only index 1.2s, search 0.2s; release binary 39 MB with embeddings. Hybrid was not clearly better than BM25 on
+the lexical test queries (see report); it is for paraphrase queries.
+
 ## Backends
 
 - **`acli` (default)**: shells out to `acli jira workitem search|view|edit|create|transition|link`.
@@ -107,7 +132,7 @@ Rate limiting: HTTP 429 (REST) or 429/"rate limit" text from acli triggers expon
 ## Development
 
 ```sh
-cargo test                       # 47 tests (52 with --features rest)
+cargo test                       # 67 tests (72 with --features rest)
 cargo clippy --all-targets -- -D warnings
 ```
 

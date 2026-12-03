@@ -11,6 +11,8 @@ use jirasync::adapters::store::{Store, default_state_root};
 use jirasync::app::Engine;
 use jirasync::config::{BackendKind, Config};
 use jirasync::ports::Backend;
+use jirasync::search::Index;
+use jirasync::search::embed::Embedder;
 
 #[derive(Parser)]
 #[command(name = "jirasync", version, about = "Bidirectional Jira <-> local file sync")]
@@ -44,6 +46,28 @@ enum Cmd {
         remote: bool,
         #[arg(short, long)]
         mapping: Option<String>,
+    },
+    /// Build/refresh the local search index (SQLite FTS5) from issues/*.json, incrementally
+    Index {
+        /// Also index markdown files under this directory (repeatable; skips *.comments.md)
+        #[arg(long)]
+        docs: Vec<PathBuf>,
+        /// Skip computing embeddings even when built with `--features embeddings`
+        #[arg(long)]
+        no_embed: bool,
+    },
+    /// Find tickets (and indexed doc sections) related to free text, e.g. a statement of work
+    Search {
+        /// Query text; `-` reads stdin
+        query: String,
+        #[arg(short, long, default_value_t = 10)]
+        limit: usize,
+        /// Emit [{kind,key_or_path,title,score,status,epic,snippet,url}]
+        #[arg(long)]
+        json: bool,
+        /// BM25 only, even when vectors are indexed
+        #[arg(long)]
+        no_embed: bool,
     },
     /// Write allowlisted local edits (and new issue files) back to Jira
     Push {
@@ -111,6 +135,7 @@ async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd) -> 
             }
             Ok(ExitCode::SUCCESS)
         }
+        Cmd::Index { .. } | Cmd::Search { .. } => unreachable!("handled before backend setup"),
         Cmd::Push { keys, dry_run, yes } => {
             let plan = engine.plan_push(&keys, &cfg.write_allowlist, cfg.default_project.as_deref()).await?;
             print!("{}", plan.render());
@@ -153,13 +178,18 @@ async fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     let store = Store::new(&cfg.output_dir, &default_state_root());
+    let cmd = match cli.cmd {
+        Cmd::Index { docs, no_embed } => return index_cmd(&cfg, &store, &docs, no_embed),
+        Cmd::Search { query, limit, json, no_embed } => return search_cmd(&cfg, &store, &query, limit, json, no_embed),
+        other => other,
+    };
     let read_only = std::env::var_os("JIRASYNC_READ_ONLY").is_some_and(|v| !v.is_empty() && v != "0");
     match cfg.backend {
         BackendKind::Acli => {
             let backend = AcliBackend::new(read_only, store.state_dir().join("scratch"));
-            run(&backend, &cfg, &store, cli.cmd).await
+            run(&backend, &cfg, &store, cmd).await
         }
-        BackendKind::Rest => rest(&cfg, &store, cli.cmd, read_only).await,
+        BackendKind::Rest => rest(&cfg, &store, cmd, read_only).await,
     }
 }
 
@@ -176,4 +206,49 @@ async fn rest(cfg: &Config, store: &Store, cmd: Cmd, read_only: bool) -> Result<
 #[cfg(not(feature = "rest"))]
 async fn rest(_: &Config, _: &Store, _: Cmd, _: bool) -> Result<ExitCode> {
     bail!("backend: rest requires building with `--features rest`")
+}
+
+fn open_index(cfg: &Config, store: &Store) -> Result<Index> {
+    Index::open(&store.state_dir().join("search.db"), cfg.site.clone())
+}
+
+#[cfg(feature = "embeddings")]
+fn embedder() -> Result<Option<Box<dyn Embedder>>> {
+    Ok(Some(Box::new(jirasync::search::embed::fast::FastEmbedder::new()?)))
+}
+
+#[cfg(not(feature = "embeddings"))]
+fn embedder() -> Result<Option<Box<dyn Embedder>>> {
+    Ok(None)
+}
+
+fn index_cmd(cfg: &Config, store: &Store, docs: &[PathBuf], no_embed: bool) -> Result<ExitCode> {
+    let mut ix = open_index(cfg, store)?;
+    let emb = if no_embed { None } else { embedder()? };
+    let st = ix.index_all(&store.issues_dir(), docs, emb.as_deref())?;
+    println!("indexed {} rows: +{} ~{} -{} ={} unchanged, {} embedded", ix.count()?, st.added, st.updated, st.removed, st.unchanged, st.embedded);
+    Ok(ExitCode::SUCCESS)
+}
+
+fn search_cmd(cfg: &Config, store: &Store, query: &str, limit: usize, json: bool, no_embed: bool) -> Result<ExitCode> {
+    let ix = open_index(cfg, store)?;
+    if ix.count()? == 0 {
+        bail!("search index is empty; run `jirasync index` first");
+    }
+    let text = if query == "-" { std::io::read_to_string(std::io::stdin())? } else { query.to_string() };
+    let emb = if no_embed || !ix.has_vectors() { None } else { embedder()? };
+    let hits = ix.search(&text, limit, emb.as_deref())?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&hits)?);
+    } else if hits.is_empty() {
+        println!("no matches");
+    }
+    if !json {
+        for (i, h) in hits.iter().enumerate() {
+            let meta = [h.status.as_deref(), h.epic.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" | ");
+            println!("{:>2}. [{}] {} {}  ({:.3}){}", i + 1, h.kind, h.key_or_path, h.title, h.score, if meta.is_empty() { String::new() } else { format!("  {meta}") });
+            println!("      {}", h.snippet);
+        }
+    }
+    Ok(ExitCode::SUCCESS)
 }
