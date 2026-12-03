@@ -1490,6 +1490,7 @@ dependencies = [
  "clap",
  "fastembed",
  "futures",
+ "hf-hub",
  "reqwest",
  "rusqlite",
  "serde",
