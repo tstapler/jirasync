@@ -14,7 +14,8 @@ const SCHEMA_VERSION: &str = "2";
 const CANDIDATES: usize = 50;
 const RRF_K: f64 = 60.0;
 const EMBED_BATCH: usize = 32;
-const EMBED_TEXT_MAX: usize = 1500;
+/// ~200 tokens: embedding cost grows with token count, and the head of a ticket carries its topic.
+const EMBED_TEXT_MAX: usize = 800;
 /// In the combined list, every third slot goes to a doc chunk (tickets are the primary answer).
 const DOC_EVERY: usize = 3;
 

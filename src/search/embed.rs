@@ -53,11 +53,15 @@ pub mod fast {
     use std::sync::Mutex;
 
     use anyhow::{Context, Result};
-    use fastembed::{EmbeddingModel, TextInitOptions, TextEmbedding};
+    use fastembed::{AutoDevicePolicy, EmbeddingModel, TextEmbedding, TextInitOptions};
 
     use super::Embedder;
 
     pub const MODEL_ID: &str = "bge-small-en-v1.5-q";
+    /// Rows per ONNX run after length-sorting; small so padding stays near the real token count.
+    const BATCH: usize = 8;
+    /// Token cap matching `EMBED_TEXT_MAX` (800 chars) with headroom for identifiers that tokenize poorly.
+    const MAX_TOKENS: usize = 256;
 
     pub struct FastEmbedder(Mutex<TextEmbedding>);
 
@@ -68,10 +72,22 @@ pub mod fast {
         PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".cache/jirasync/models")
     }
 
+    /// `JIRASYNC_EMBED_THREADS` overrides; else half the cores, at most 6 (more threads did not help short sequences).
+    fn intra_threads() -> usize {
+        let env = std::env::var("JIRASYNC_EMBED_THREADS").ok().and_then(|v| v.parse().ok());
+        env.unwrap_or_else(|| (std::thread::available_parallelism().map_or(2, |n| n.get()) / 2).clamp(1, 6))
+    }
+
     impl FastEmbedder {
         /// Downloads the model into the XDG cache on first use.
         pub fn new() -> Result<Self> {
-            let opts = TextInitOptions::new(EmbeddingModel::BGESmallENV15Q).with_cache_dir(cache_dir()).with_show_download_progress(true);
+            let opts = TextInitOptions::new(EmbeddingModel::BGESmallENV15Q)
+                .with_cache_dir(cache_dir())
+                .with_show_download_progress(true)
+                .with_max_length(MAX_TOKENS)
+                .with_intra_threads(intra_threads())
+                // Default auto-selection registers CoreML on macOS, which is slower than the CPU EP for this int8 model.
+                .with_auto_device(AutoDevicePolicy::PreferCPU);
             Ok(Self(Mutex::new(TextEmbedding::try_new(opts).context("loading embedding model")?)))
         }
     }
@@ -80,8 +96,21 @@ pub mod fast {
         fn model_id(&self) -> &str {
             MODEL_ID
         }
+        /// Batches are formed over length-sorted rows: fastembed pads every batch to its longest row, so
+        /// mixed lengths in one 256-row default batch cost several times the real token count.
         fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-            self.0.lock().map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?.embed(texts, None).context("embedding failed")
+            let mut order: Vec<usize> = (0..texts.len()).collect();
+            order.sort_by_key(|&i| texts[i].len());
+            let mut out: Vec<Vec<f32>> = vec![Vec::new(); texts.len()];
+            let mut m = self.0.lock().map_err(|_| anyhow::anyhow!("embedder lock poisoned"))?;
+            for idx in order.chunks(BATCH) {
+                let batch: Vec<&str> = idx.iter().map(|&i| texts[i].as_str()).collect();
+                let vecs = m.embed(batch, Some(BATCH)).context("embedding failed")?;
+                for (&i, v) in idx.iter().zip(vecs) {
+                    out[i] = v;
+                }
+            }
+            Ok(out)
         }
     }
 }
