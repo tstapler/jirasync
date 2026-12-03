@@ -1,0 +1,6 @@
+id	type	query	relevant (registered before the first run of these queries)
+H1	paraphrase	limit who can push changes to the deployment manifests repositories	2563 2380
+H2	paraphrase	spread replicas of one service across different hosts when scheduling	435
+H3	paraphrase	split the capacity shortfall alarm into its separate causes	2256
+H4	paraphrase	give AI assistants read-only tooling to investigate incidents on clusters	2433 2383
+H5	lexical	container start failures caused by ResourceQuota conflict	1256
