@@ -1,0 +1,14 @@
+# Copy to jirasync.yaml. Site/project values are placeholders.
+site: example.atlassian.net      # needed only for backend: rest
+backend: acli                    # acli (default) | rest (build with --features rest)
+output_dir: jira                 # relative to this file; keep base snapshots out of here (they live in XDG state)
+concurrency: 6                   # bounded parallel fetches
+default_project: PROJ            # used by `push` when a new issue file has no fields.project.key
+
+# Fields `push` is allowed to write. Anything else edited locally is reported and skipped.
+# Choices: summary, description, labels, parent, assignee, priority, status, links
+write_allowlist: [summary, description, labels]
+
+mappings:
+  - name: open-backlog
+    jql: "project = PROJ AND statusCategory != Done"
