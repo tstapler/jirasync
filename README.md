@@ -98,26 +98,98 @@ Drop a JSON file in `issues/` whose name is *not* an issue key (e.g. `issues/new
 
 ```sh
 jirasync index [--docs DIR]...          # incremental (content hash); index lives at $XDG_STATE_HOME/jirasync/<hash>/search.db
-jirasync search "free text or a whole paragraph" [--limit 10] [--json]
+jirasync search "free text or a whole paragraph" [--limit 10] [--kind issue|doc|all] [--json]
 jirasync search - < sow.txt             # query from stdin
 ```
 
-Single binary, no daemon/server/Python. Default build: SQLite FTS5 (bundled) with BM25 over one row per issue
-(key, summary, labels, epic `KEY: summary`, status, description and comments flattened from ADF). Summary and key
-outweigh body (weights 10/8 vs 1). Query text is tokenized into quoted, OR-ed, porter-stemmed terms with stopwords
-dropped, so operators, quotes, colons and `CAP-123` cannot break FTS5 syntax (a key also matches as a phrase).
-`--docs DIR` also indexes markdown (recursive, skips `*.comments.md`) chunked by heading; hits carry `kind` = `issue` or `doc`.
-`--json` emits `[{kind, key_or_path, title, score, status, epic, snippet, url}]`; issue `url` is `https://<site>/browse/KEY`
-from the config `site` (null when unset). Scores are only comparable within one query. Issues and doc chunks share one BM25 corpus.
+`index` and `search` only need `output_dir` (and `site` for URLs) in `jirasync.yaml`; a `mappings` entry is required by `pull`/`status`/`push` only.
 
-Optional semantic mode: `cargo build --release --features embeddings` (fastembed / ONNX Runtime in-process,
-`bge-small-en-v1.5` quantized). `index` then also stores vectors (f32 blobs in the same SQLite file) and `search`
-fuses BM25 and brute-force cosine by reciprocal rank fusion (k=60). `--no-embed` skips it on either command.
-The model downloads once to `$XDG_CACHE_HOME/jirasync/models` (default `~/.cache/jirasync/models`).
-Measured on an Apple-silicon Mac with the 500-row fixture (456 issues + 44 doc chunks): model cache 64 MB
-(66 MB `model_optimized.onnx`); cold first `index` (download + embed) 2m52s; warm full re-embed 200s (CPU, about 0.4 s/row);
-unchanged re-index 1s; BM25-only index 1.2s, search 0.2s; release binary 39 MB with embeddings. Hybrid was not clearly better than BM25 on
-the lexical test queries (see report); it is for paraphrase queries.
+SQLite FTS5 (bundled) with BM25 over one row per issue (key, summary, labels, epic `KEY: summary`, status, description and
+comments flattened from ADF). Summary and key outweigh body (weights 10/8 vs 1). Query text is tokenized into quoted, OR-ed,
+porter-stemmed terms with stopwords dropped, so operators, quotes, colons and `CAP-123` cannot break FTS5 syntax.
+`--docs DIR` also indexes markdown (recursive, skips `*.comments.md`) chunked by heading; hits carry `kind` = `issue` or `doc`.
+
+Tickets and doc chunks are **ranked separately** (their BM25 scores are not comparable), then `--kind all` (default) interleaves
+two tickets per doc chunk; `--kind issue` / `--kind doc` return one kind. Rows without a description show summary, epic and
+labels as the snippet. `--json` emits `[{kind, key_or_path, title, score, kind_score, status, epic, snippet, url}]`.
+`score` orders the list: the raw per-kind score for `--kind issue|doc`, and for `--kind all` a rank-based fused score
+(`1/(60+position)`), so it is always monotone down the list. `kind_score` is the raw BM25 (or hybrid) score within that hit's own kind;
+neither is comparable across queries. Ties break by index insertion order. Indexing `--docs DIR` only ever removes rows under `DIR/`, never a sibling such as `DIR-old`.
+
+### Semantic (hybrid) search, no docker/Python/Ollama
+
+```sh
+cargo install --path . --features embeddings     # one binary; embeddings via fastembed + ONNX Runtime, in-process
+jirasync index --docs ../docs                    # first run downloads the model and starts the daemon
+jirasync search "keep nodes from running out of IPs" --kind issue
+```
+
+With the `embeddings` feature, `index` stores a vector per row and `search` fuses BM25 and cosine (brute force) per kind by
+reciprocal rank fusion (k=60). `--no-embed` skips it on either command.
+
+- **Daemon.** Embedding runs in a small local daemon (`jirasync embed serve`) that loads the quantized `bge-small-en-v1.5`
+  once. `index`/`search` start it on demand (detached, log in `embed.log`), wait up to 180s (`JIRASYNC_EMBED_START_TIMEOUT_SECS`)
+  for it, and **fall back to BM25-only with a one-line warning** if it cannot start. It exits after 15 idle minutes
+  (`--idle 90s|15m|2h|0`), on SIGTERM, or on `jirasync embed stop`. `jirasync embed status` shows pid, model, uptime.
+- **Where things live.** Socket, pidfile, lock and log: `$XDG_RUNTIME_DIR/jirasync/` if set, else
+  `$XDG_STATE_HOME/jirasync/embed/` (default `~/.local/state/jirasync/embed/`). Directory 0700, files and socket 0600.
+  `--port N` serves on `127.0.0.1:N` instead (loopback only; never non-loopback).
+- **Protocol.** Length-prefixed JSON (`u32` big-endian length, then `{"v":1,"op":"embed","texts":[...]}` ->
+  `{"v":1,"ok":true,"model","dim","vectors"}`); max 64 texts / 8192 chars per text / 4 MiB per request.
+- **Model cache.** `$XDG_CACHE_HOME/jirasync/models` (default `~/.cache/jirasync/models`), 64 MB, downloaded once from the pinned revision below.
+- **Failure behaviour.** If the daemon dies mid-search, `search` prints a warning and returns BM25-only results. If it fails during `index`, rows are still indexed without vectors. An index holding vectors from a different model is never mixed or purged: delete `search.db` to re-embed.
+- **Threads.** ONNX intra-op threads default to half the cores, at most 6; override with `JIRASYNC_EMBED_THREADS`.
+
+#### Security
+
+- **Model integrity.** The model is fetched from `Qdrant/bge-small-en-v1.5-onnx-Q` at the pinned Hugging Face commit
+  `aa8f8b060edb00e03bfdd08813a2949946c8ba55`, and each of the five files (ONNX model and four tokenizer files) is checked against a
+  SHA-256 compiled into the binary before it is loaded; a mismatch aborts with an error. The pins live in `src/search/embed.rs`
+  (`REVISION`, `FILES`). This is integrity pinning of what the client downloaded over HTTPS, not a signature from the model author.
+  `fastembed`'s own download path cannot pin a revision or verify checksums, so jirasync does not use it.
+- **Local access.** The unix socket is 0600 in a 0700 directory (published by rename from a private staging dir, so there is no window
+  with looser permissions), and `--socket PATH` only replaces a leftover socket you own that nothing answers on; it refuses regular files, symlinks and live servers.
+  Connections are capped (32), and a client that stalls on reading or writing is dropped after 60s/30s.
+- **TCP mode is unauthenticated.** `--port N` binds `127.0.0.1` only, but any local process (any user on a shared host) can then request
+  embeddings or shut the daemon down. It is kept as an explicit opt-in for setups where a unix socket is not reachable; prefer the default socket. I did not add a token
+  file because that would not protect against a same-user attacker and the default path already avoids the problem.
+
+Optional launchd agent (example only, not installed; the daemon already auto-starts, so this just keeps it warm; adjust the binary path):
+
+```xml
+<!-- ~/Library/LaunchAgents/dev.jirasync.embed.plist -->
+<plist version="1.0"><dict>
+  <key>Label</key><string>dev.jirasync.embed</string>
+  <key>ProgramArguments</key><array>
+    <string>/Users/YOU/.cargo/bin/jirasync</string><string>embed</string><string>serve</string><string>--idle</string><string>0</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict></plist>
+```
+
+### Measured (Apple-silicon Mac, 18 cores, 501 rows = 457 issues + 44 doc chunks)
+
+The host was saturated by unrelated processes (load average 40-65), so wall times varied up to 2.6x between identical runs.
+- Embedding all rows, previous in-process code: 170-243 s (about 0.4 s/row). Now: 27 s twice at load 40-55, 71 s once at load 50-70.
+- Cold first run with model download (64 MB) and embed, previous code: 2m32s. Model load from a warm cache takes 0.1-0.5 s (`load=` in `embed_bench`); the download itself was not re-timed.
+- Unchanged re-index 0.1 s; BM25-only index about 1 s; release binary with embeddings 39 MB.
+- `cargo run --release --features embeddings --example embed_bench -- <issues_dir>` reproduces the per-config probes (env knobs listed in its header).
+
+### Retrieval check
+
+`eval/queries.tsv` holds 5 lexical and 12 paraphrase queries with the ticket keys judged relevant from titles; `eval/heldout.tsv`
+holds 5 more written and committed before they were first run. Any relevant ticket in the top 3:
+
+| set | mode | BM25-only | hybrid (RRF) |
+|---|---|---|---|
+| 17 queries | `--kind issue` (3 ticket slots) | 9 | 13 |
+| 17 queries | default `--kind all` (2 ticket slots + 1 doc) | 8 | 11 |
+| 5 held-out | `--kind issue` / `--kind all` | 2 / 2 | 3 / 3 |
+
+Hybrid loses one query that BM25 wins (P10): BM25 scores 2430, 2582 and 2262 within 2% (12.45, 12.17, 12.07) and the vectors rank
+2582, 2262 and 2583 above 2430, so RRF puts it fourth. Normalized-score fusion was also tried and was not better (12/17, 3/5 held-out), so RRF stays. One judge, 22
+queries, one corpus: a smoke test, not a benchmark.
 
 ## Backends
 
@@ -132,12 +204,12 @@ Rate limiting: HTTP 429 (REST) or 429/"rate limit" text from acli triggers expon
 ## Development
 
 ```sh
-cargo test                       # 67 tests (72 with --features rest)
-cargo clippy --all-targets -- -D warnings
+cargo test                       # 106 tests (111 with --features rest)
+cargo clippy --all-targets -- -D warnings   # also with --features embeddings
 ```
 
 Layout (ports and adapters): `src/domain` (pure: fields, merge, index), `src/ports.rs` (`Backend`, `CommandRunner`),
-`src/adapters` (acli, rest, retry, secret, store), `src/app.rs` (pull/status/push use-cases), `src/main.rs` (clap + anyhow).
+`src/adapters` (acli, rest, retry, secret, store), `src/search` (FTS5 index, embedder port), `src/embedsrv` (embedding daemon: protocol, server, client, auto-spawn), `src/app.rs` (pull/status/push use-cases), `src/main.rs` (clap + anyhow).
 Planning artifacts: `project_plans/jirasync/`.
 
 ## Known limitations

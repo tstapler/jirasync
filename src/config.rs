@@ -35,6 +35,8 @@ pub struct Config {
     pub write_allowlist: Vec<String>,
     /// Project key used when creating an issue file that does not name one.
     pub default_project: Option<String>,
+    /// Needed by pull/status/push only; `index` and `search` work without any.
+    #[serde(default)]
     pub mappings: Vec<Mapping>,
 }
 
@@ -51,9 +53,6 @@ fn d_allow() -> Vec<String> {
 impl Config {
     pub fn parse(yaml: &str) -> Result<Self, SyncError> {
         let cfg: Config = serde_yaml::from_str(yaml).map_err(|e| SyncError::Config(e.to_string()))?;
-        if cfg.mappings.is_empty() {
-            return Err(SyncError::Config("at least one mapping is required".into()));
-        }
         if cfg.concurrency == 0 {
             return Err(SyncError::Config("concurrency must be >= 1".into()));
         }
@@ -61,6 +60,13 @@ impl Config {
             return Err(SyncError::Config(format!("write_allowlist: unknown field '{bad}' (allowed: {})", EDITABLE.join(", "))));
         }
         Ok(cfg)
+    }
+
+    pub fn require_mappings(&self) -> Result<(), SyncError> {
+        if self.mappings.is_empty() {
+            return Err(SyncError::Config("at least one mapping is required for pull/status/push".into()));
+        }
+        Ok(())
     }
 
     /// Relative `output_dir` is resolved against the config file's directory.
@@ -88,9 +94,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_should_reject_unknown_allowlist_field_and_empty_mappings() {
+    fn parse_should_reject_unknown_allowlist_field_and_unknown_keys() {
         assert!(Config::parse("mappings: [{name: a, jql: x}]\nwrite_allowlist: [bogus]\n").is_err());
-        assert!(Config::parse("mappings: []\n").is_err());
         assert!(Config::parse("mappings: [{name: a, jql: x}]\nunknown_key: 1\n").is_err());
+    }
+
+    #[test]
+    fn parse_should_allow_missing_mappings_but_require_them_for_sync() {
+        let c = Config::parse("site: example.atlassian.net\n").unwrap();
+        assert!(c.mappings.is_empty());
+        assert!(c.require_mappings().is_err());
+        assert!(Config::parse("mappings: [{name: a, jql: x}]\n").unwrap().require_mappings().is_ok());
     }
 }

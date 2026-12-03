@@ -1,0 +1,18 @@
+id	type	query	relevant (pre-registered from ticket titles; lexical rows judged after the fact, see report)
+L1	lexical	Karpenter 1.15	2503 2545
+L2	lexical	deployment safety for NOP blue/green and daemonset percentage rollouts	2554 2159 2019 2264
+L3	lexical	remove failover reservations	1588
+L4	lexical	NOP on Mako multi-region	2388 2422
+L5	lexical	image signing and supply chain auditing	2230
+P1	paraphrase	keep autoscaled nodes from running out of IP addresses in one availability zone	2511
+P2	paraphrase	stop ordinary users from getting a shell inside arbitrary pods	2577 2574
+P3	paraphrase	tell application owners when a rollout is starting and when it has finished	1205
+P4	paraphrase	automatically buy and assign dedicated GPU instance reservations for approved requests	2143 2480 2481 2505
+P5	paraphrase	reduce load on the cluster API server from too many list and watch calls	2540 1992 2488
+P6	paraphrase	warn before we hit cloud provider account limits	2060
+P7	paraphrase	make creating a new Kubernetes cluster take less time	2585
+P8	paraphrase	retire old policies that limit how many tasks can be taken down at once	2137 2138 2139 2140 742
+P9	paraphrase	rotate the credentials people use to log into the GitOps tool	2221 2506
+P10	paraphrase	pods wedged because the machine restarted halfway through launching them	2430
+P11	paraphrase	keep cluster events and deleted objects so we can debug after the fact	2450 521
+P12	paraphrase	switch to cheaper smaller machine shapes to save money	1413 144

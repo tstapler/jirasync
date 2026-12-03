@@ -10,11 +10,33 @@ use sha2::{Digest, Sha256};
 use super::embed::{Embedder, cosine, from_blob, rrf, to_blob};
 use super::{adf, docs, query};
 
-const SCHEMA_VERSION: &str = "1";
+const SCHEMA_VERSION: &str = "2";
 const CANDIDATES: usize = 50;
 const RRF_K: f64 = 60.0;
 const EMBED_BATCH: usize = 32;
-const EMBED_TEXT_MAX: usize = 1500;
+/// ~200 tokens: embedding cost grows with token count, and the head of a ticket carries its topic.
+const EMBED_TEXT_MAX: usize = 800;
+/// In the combined list, every third slot goes to a doc chunk (tickets are the primary answer).
+const DOC_EVERY: usize = 3;
+
+/// Which rows a search considers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    All,
+    Issue,
+    Doc,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s {
+            "all" => Some(Kind::All),
+            "issue" => Some(Kind::Issue),
+            "doc" => Some(Kind::Doc),
+            _ => None,
+        }
+    }
+}
 
 /// One searchable row (an issue or a doc chunk).
 #[derive(Debug, Clone)]
@@ -41,7 +63,7 @@ impl Entry {
         h.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 
-    fn embed_text(&self) -> String {
+    pub fn embed_text(&self) -> String {
         let t = format!("{}. {} {}", self.title, self.epic, self.body);
         t.chars().take(EMBED_TEXT_MAX).collect()
     }
@@ -93,7 +115,11 @@ pub struct Hit {
     pub kind: String,
     pub key_or_path: String,
     pub title: String,
+    /// Ordering score: raw per-kind score for `--kind issue|doc`; for `--kind all` a rank-based fused score
+    /// (`1/(60+position)`) so the list is monotone. Not comparable across queries.
     pub score: f64,
+    /// Raw BM25 (or hybrid) score within this hit's own kind.
+    pub kind_score: f64,
     pub status: Option<String>,
     pub epic: Option<String>,
     pub snippet: String,
@@ -118,17 +144,17 @@ impl Index {
     }
 
     fn init(conn: Connection, site: Option<String>) -> Result<Self> {
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-             CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ref TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
-                 hash TEXT NOT NULL, title TEXT, status TEXT, epic TEXT, body TEXT);
-             CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, model TEXT NOT NULL, v BLOB NOT NULL);",
-        )?;
+        conn.execute_batch("PRAGMA case_sensitive_like=ON; CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);")?;
         let ver: Option<String> = conn.query_row("SELECT v FROM meta WHERE k='schema'", [], |r| r.get(0)).ok();
         if ver.as_deref() != Some(SCHEMA_VERSION) {
-            conn.execute_batch("DROP TABLE IF EXISTS fts; DELETE FROM docs; DELETE FROM vec;")?;
+            conn.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS vec;")?;
             conn.execute("INSERT OR REPLACE INTO meta VALUES('schema', ?1)", [SCHEMA_VERSION])?;
         }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, ref TEXT NOT NULL UNIQUE, source TEXT NOT NULL,
+                 hash TEXT NOT NULL, title TEXT, status TEXT, epic TEXT, labels TEXT, body TEXT);
+             CREATE TABLE IF NOT EXISTS vec(id INTEGER PRIMARY KEY, model TEXT NOT NULL, v BLOB NOT NULL);",
+        )?;
         conn.execute_batch("CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(key, title, labels, epic, body, tokenize='porter unicode61 remove_diacritics 2');")?;
         Ok(Self { conn, site })
     }
@@ -139,8 +165,9 @@ impl Index {
         let mut st = IndexStats::default();
         let tx = self.conn.transaction()?;
         let existing: HashMap<String, (i64, String)> = {
-            let mut q = tx.prepare("SELECT ref, id, hash FROM docs WHERE kind=?1 AND substr(source,1,length(?2))=?2")?;
-            q.query_map(params![kind, scope], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?))))?.collect::<Result<_, _>>()?
+            // `scope` is a directory (or empty = all): match whole path components, not a raw string prefix.
+            let mut q = tx.prepare("SELECT ref, id, hash FROM docs WHERE kind=?1 AND (?2='' OR source=?2 OR source LIKE ?3 ESCAPE '\\')")?;
+            q.query_map(params![kind, scope, like_under(scope)], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?))))?.collect::<Result<_, _>>()?
         };
         let mut seen = std::collections::HashSet::new();
         for e in entries {
@@ -157,7 +184,7 @@ impl Index {
                 }
                 None => st.added += 1,
             }
-            tx.execute("INSERT INTO docs(kind,ref,source,hash,title,status,epic,body) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![e.kind, e.reference, e.source, hash, e.title, e.status, e.epic, e.body])?;
+            tx.execute("INSERT INTO docs(kind,ref,source,hash,title,status,epic,labels,body) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)", params![e.kind, e.reference, e.source, hash, e.title, e.status, e.epic, e.labels, e.body])?;
             let id = tx.last_insert_rowid();
             tx.execute("INSERT INTO fts(rowid,key,title,labels,epic,body) VALUES(?1,?2,?3,?4,?5,?6)", params![id, e.source, e.title, e.labels, e.epic, e.body])?;
         }
@@ -209,7 +236,10 @@ impl Index {
 
     /// Embed every row lacking a vector for this model; drop vectors from other models.
     pub fn embed_missing(&mut self, emb: &dyn Embedder) -> Result<usize> {
-        self.conn.execute("DELETE FROM vec WHERE model<>?1", [emb.model_id()])?;
+        let other: Option<String> = self.conn.query_row("SELECT model FROM vec WHERE model<>?1 LIMIT 1", [emb.model_id()], |r| r.get(0)).ok();
+        if let Some(m) = other {
+            anyhow::bail!("index holds vectors from model {m:?} but the embedder is {:?}; refusing to mix them (delete search.db to re-embed)", emb.model_id());
+        }
         let todo: Vec<(i64, String)> = {
             let mut q = self.conn.prepare("SELECT id, title, epic, body FROM docs WHERE id NOT IN (SELECT id FROM vec)")?;
             q.query_map([], |r| {
@@ -237,65 +267,149 @@ impl Index {
             st.merge(self.index_docs(d)?);
         }
         if let Some(e) = emb {
-            st.embedded = self.embed_missing(e)?;
+            match self.embed_missing(e) {
+                Ok(n) => st.embedded = n,
+                Err(err) => eprintln!("warning: embeddings skipped ({err:#}); the index is usable BM25-only"),
+            }
         }
         Ok(st)
     }
 
-    pub fn has_vectors(&self) -> bool {
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_, bool>(0)).unwrap_or(false)
+    /// True when at least one vector was stored by `model`.
+    pub fn has_vectors_for(&self, model: &str) -> bool {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM vec WHERE model=?1)", [model], |r| r.get::<_, bool>(0)).unwrap_or(false)
     }
 
     pub fn count(&self) -> Result<usize> {
         Ok(self.conn.query_row("SELECT count(*) FROM docs", [], |r| r.get::<_, i64>(0))? as usize)
     }
 
-    fn bm25(&self, m: &str, n: usize) -> Result<Vec<(i64, f64, String)>> {
+    fn bm25(&self, m: &str, kind: &str, n: usize) -> Result<Vec<(i64, f64, String)>> {
         let mut q = self.conn.prepare(
-            "SELECT rowid, bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0), snippet(fts, 4, '', '', '...', 24) FROM fts WHERE fts MATCH ?1 ORDER BY bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0) LIMIT ?2",
+            "SELECT fts.rowid, bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0), snippet(fts, 4, '', '', '...', 24) FROM fts JOIN docs ON docs.id = fts.rowid
+             WHERE fts MATCH ?1 AND docs.kind = ?2 ORDER BY bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0), docs.id LIMIT ?3",
         )?;
-        Ok(q.query_map(params![m, n as i64], |r| Ok((r.get(0)?, -r.get::<_, f64>(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)
+        Ok(q.query_map(params![m, kind, n as i64], |r| Ok((r.get(0)?, -r.get::<_, f64>(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)
     }
 
-    fn cosine_rank(&self, qv: &[f32], model: &str, n: usize) -> Result<Vec<(i64, f32)>> {
-        let mut q = self.conn.prepare("SELECT id, v FROM vec WHERE model=?1")?;
-        let mut all: Vec<(i64, f32)> = q.query_map([model], |r| Ok((r.get::<_, i64>(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?))))?.map(|x| x.map(|(id, v)| (id, cosine(qv, &v)))).collect::<Result<_, _>>()?;
-        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    fn cosine_rank(&self, qv: &[f32], model: &str, kind: &str, n: usize) -> Result<Vec<(i64, f32)>> {
+        let mut q = self.conn.prepare("SELECT vec.id, vec.v FROM vec JOIN docs ON docs.id = vec.id WHERE vec.model=?1 AND docs.kind=?2")?;
+        let mut all: Vec<(i64, f32)> = q.query_map(params![model, kind], |r| Ok((r.get::<_, i64>(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?))))?.filter(|x| x.as_ref().is_ok_and(|(_, v)| v.len() == qv.len())).map(|x| x.map(|(id, v)| (id, cosine(qv, &v)))).collect::<Result<_, _>>()?;
+        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         all.truncate(n);
         Ok(all)
     }
 
-    /// BM25 search; with an embedder and stored vectors, fuse with cosine ranking via RRF.
-    pub fn search(&self, text: &str, limit: usize, emb: Option<&dyn Embedder>) -> Result<Vec<Hit>> {
-        let bm = match query::to_match(text) {
-            Some(m) => self.bm25(&m, CANDIDATES.max(limit))?,
+    /// Best-first `(id, score)` for one kind: BM25, or BM25 fused with cosine by RRF when `qv` is given.
+    fn rank_kind(&self, kind: &str, match_expr: Option<&str>, qv: Option<(&[f32], &str)>, n: usize, snippets: &mut HashMap<i64, String>) -> Result<Vec<(i64, f64)>> {
+        let bm = match match_expr {
+            Some(m) => self.bm25(m, kind, n)?,
             None => vec![],
         };
-        let snippets: HashMap<i64, String> = bm.iter().map(|(id, _, s)| (*id, s.clone())).collect();
-        let mut ranked: Vec<(i64, f64)> = bm.iter().map(|(id, s, _)| (*id, *s)).collect();
-        if let Some(e) = emb {
-            let have: i64 = self.conn.query_row("SELECT count(*) FROM vec WHERE model=?1", [e.model_id()], |r| r.get(0))?;
-            if have > 0 {
-                let qv = e.embed(&[text.chars().take(EMBED_TEXT_MAX).collect()])?.into_iter().next().context("embedder returned nothing")?;
-                let cos = self.cosine_rank(&qv, e.model_id(), CANDIDATES.max(limit))?;
-                ranked = rrf(&[bm.iter().map(|b| b.0).collect(), cos.iter().map(|c| c.0).collect()], RRF_K);
+        snippets.extend(bm.iter().map(|(id, _, s)| (*id, s.clone())));
+        let Some((qv, model)) = qv else {
+            return Ok(bm.into_iter().map(|(id, s, _)| (id, s)).collect());
+        };
+        let cos = self.cosine_rank(qv, model, kind, n)?;
+        Ok(rrf(&[bm.iter().map(|b| b.0).collect(), cos.iter().map(|c| c.0).collect()], RRF_K))
+    }
+
+    /// BM25 search over all kinds; with an embedder and stored vectors, fuse with cosine ranking via RRF.
+    pub fn search(&self, text: &str, limit: usize, emb: Option<&dyn Embedder>) -> Result<Vec<Hit>> {
+        self.search_kind(text, limit, Kind::All, emb)
+    }
+
+    /// Each kind is ranked on its own (BM25 scores are only comparable within one corpus slice), then
+    /// `Kind::All` interleaves them: two issues per doc chunk, the rest filling once one list runs out.
+    pub fn search_kind(&self, text: &str, limit: usize, kind: Kind, emb: Option<&dyn Embedder>) -> Result<Vec<Hit>> {
+        let m = query::to_match(text);
+        let n = CANDIDATES.max(limit);
+        let qv = match emb {
+            Some(e) if self.has_vectors_for(e.model_id()) => match e.embed(&[text.chars().take(EMBED_TEXT_MAX).collect()]).map(|v| v.into_iter().next()) {
+                Ok(Some(v)) => Some((v, e.model_id().to_string())),
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!("warning: embedding the query failed ({err:#}); showing BM25-only results");
+                    None
+                }
+            },
+            _ => None,
+        };
+        let qv_ref = qv.as_ref().map(|(v, m)| (v.as_slice(), m.as_str()));
+        let mut snippets = HashMap::new();
+        let mut lists: Vec<Vec<(i64, f64)>> = Vec::new();
+        for k in [("issue", Kind::Issue), ("doc", Kind::Doc)] {
+            if kind == Kind::All || kind == k.1 {
+                lists.push(self.rank_kind(k.0, m.as_deref(), qv_ref, n, &mut snippets)?);
             }
         }
-        ranked.truncate(limit);
-        ranked.into_iter().map(|(id, score)| self.hit(id, score, snippets.get(&id))).collect()
+        let merged = match lists.len() {
+            1 => lists.remove(0),
+            _ => interleave(&lists[0], &lists[1], DOC_EVERY),
+        };
+        merged
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(pos, (id, score))| {
+                let mut h = self.hit(id, score, snippets.get(&id))?;
+                if kind == Kind::All {
+                    h.score = 1.0 / (RRF_K + pos as f64 + 1.0);
+                }
+                Ok(h)
+            })
+            .collect()
     }
 
     fn hit(&self, id: i64, score: f64, snippet: Option<&String>) -> Result<Hit> {
-        let (kind, source, title, status, epic, body): (String, String, String, String, String, String) = self.conn.query_row(
-            "SELECT kind, source, title, status, epic, body FROM docs WHERE id=?1",
+        let (kind, source, title, status, epic, labels, body): (String, String, String, String, String, String, String) = self.conn.query_row(
+            "SELECT kind, source, title, status, epic, labels, body FROM docs WHERE id=?1",
             [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
         )?;
-        let snippet = snippet.filter(|s| !s.is_empty()).cloned().unwrap_or_else(|| body.chars().take(160).collect()).replace('\n', " ");
+        let snippet = snippet.filter(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| fallback_snippet(&title, &epic, &labels, &body)).replace('\n', " ");
         let url = if kind == "issue" { self.site.as_deref().map(|site| format!("{}/browse/{source}", base_url(site))) } else { Some(format!("file://{source}")) };
         let nz = |s: String| (!s.is_empty()).then_some(s);
-        Ok(Hit { kind, key_or_path: source, title, score, status: nz(status), epic: nz(epic), snippet, url })
+        Ok(Hit { kind, key_or_path: source, title, score, kind_score: score, status: nz(status), epic: nz(epic), snippet, url })
     }
+}
+
+/// Start of the body, or for rows with no body the summary, epic, and labels so the snippet is never blank.
+fn fallback_snippet(title: &str, epic: &str, labels: &str, body: &str) -> String {
+    if !body.trim().is_empty() {
+        return body.trim().chars().take(160).collect();
+    }
+    let parts = [title.to_string(), epic.to_string(), if labels.is_empty() { String::new() } else { format!("labels: {labels}") }];
+    parts.into_iter().filter(|p| !p.is_empty()).collect::<Vec<_>>().join(" | ")
+}
+
+/// `primary` order with one `secondary` item after every `every - 1` primaries; leftovers append.
+fn interleave(primary: &[(i64, f64)], secondary: &[(i64, f64)], every: usize) -> Vec<(i64, f64)> {
+    let (mut p, mut s) = (primary.iter(), secondary.iter());
+    let mut out = Vec::with_capacity(primary.len() + secondary.len());
+    loop {
+        let before = out.len();
+        for _ in 0..every - 1 {
+            out.extend(p.next().copied());
+        }
+        out.extend(s.next().copied());
+        if out.len() == before {
+            return out;
+        }
+    }
+}
+
+/// LIKE pattern matching paths strictly under `dir` (`%`, `_` and `\` in `dir` are literal).
+fn like_under(dir: &str) -> String {
+    let mut p = String::with_capacity(dir.len() + 2);
+    for c in dir.trim_end_matches('/').chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push_str("/%");
+    p
 }
 
 fn base_url(site: &str) -> String {
