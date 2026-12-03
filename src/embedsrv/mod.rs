@@ -11,5 +11,5 @@ pub mod server;
 #[cfg(test)]
 mod tests;
 
-pub use client::{EmbedClient, Endpoint, ProcessSpawner, Spawner, auto_embedder, connect_or_spawn};
+pub use client::{EmbedClient, Endpoint, ProcessSpawner, Spawner, auto_embedder, connect_or_spawn, exit_reason};
 pub use paths::EmbedPaths;

@@ -137,8 +137,13 @@ impl Spawner for ProcessSpawner {
 
     fn early_exit(&mut self) -> Option<String> {
         let status = self.child.as_mut()?.try_wait().ok().flatten()?;
-        Some(format!("server exited with {status}; see {}", self.log.display()))
+        exit_reason(status, &self.log)
     }
+}
+
+/// A clean exit means this daemon lost the single-instance lock to a concurrent spawn, so keep waiting for the winner.
+pub fn exit_reason(status: std::process::ExitStatus, log: &Path) -> Option<String> {
+    (!status.success()).then(|| format!("server exited with {status}; see {}", log.display()))
 }
 
 /// Connects to a running daemon, or spawns one and waits up to `timeout` for it to answer a ping.

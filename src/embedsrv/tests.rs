@@ -201,3 +201,155 @@ fn server_should_report_bad_requests_without_dying() {
     c.shutdown().unwrap();
     h.join().unwrap().unwrap();
 }
+
+#[test]
+fn exit_reason_should_treat_a_clean_exit_as_a_lost_race_not_a_failure() {
+    let ok = std::process::Command::new("true").status().unwrap();
+    let bad = std::process::Command::new("false").status().unwrap();
+    let log = std::path::Path::new("/tmp/x.log");
+    assert_eq!(exit_reason(ok, log), None);
+    assert!(exit_reason(bad, log).unwrap().contains("x.log"));
+}
+
+/// Starts two daemons at once, like two parallel `search` runs; the loser exits 0 on the lock.
+struct RaceSpawner {
+    dir: std::path::PathBuf,
+    handles: Vec<JoinHandle<Result<()>>>,
+}
+
+impl Spawner for RaceSpawner {
+    fn spawn(&mut self) -> Result<()> {
+        self.handles = vec![start(&self.dir, None), start(&self.dir, None)];
+        Ok(())
+    }
+    fn early_exit(&mut self) -> Option<String> {
+        let loser_done = self.handles.iter().any(|h| h.is_finished());
+        loser_done.then(|| exit_reason(std::process::Command::new("true").status().unwrap(), std::path::Path::new("log"))).flatten()
+    }
+}
+
+#[test]
+fn connect_or_spawn_should_succeed_when_a_concurrent_spawn_loses_the_lock() {
+    let d = dir();
+    let ep = Endpoint::Unix(EmbedPaths::in_dir(d.path()).socket);
+    let mut sp = RaceSpawner { dir: d.path().to_path_buf(), handles: vec![] };
+    let c = connect_or_spawn(&ep, &mut sp, Duration::from_secs(10)).expect("loser exiting 0 must not abort the wait");
+    c.shutdown().unwrap();
+    for h in sp.handles {
+        h.join().unwrap().unwrap();
+    }
+}
+
+fn run_serve(sock: &std::path::Path, emb: Arc<dyn Embedder>, idle: Option<Duration>, limits: server::Limits) -> JoinHandle<Result<()>> {
+    let path = sock.to_path_buf();
+    let h = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()?;
+        rt.block_on(async { server::serve(server::Listener::bind_unix(&path)?, emb, idle, limits, std::future::pending()).await })
+    });
+    while !sock.exists() && !h.is_finished() {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h
+}
+
+#[test]
+fn server_should_cap_connections_and_drop_idle_ones_after_the_read_timeout() {
+    let d = dir();
+    let sock = d.path().join("c.sock");
+    let limits = server::Limits { read_timeout: Duration::from_millis(400), write_timeout: Duration::from_secs(5), max_connections: 1 };
+    let h = run_serve(&sock, Arc::new(Fake), None, limits);
+    let hog = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let t = Instant::now();
+    let c = EmbedClient::connect(&Endpoint::Unix(sock.clone())).unwrap();
+    assert!(t.elapsed() >= Duration::from_millis(300), "second client was served while the only slot was held ({:?})", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(5));
+    drop(hog);
+    c.shutdown().unwrap();
+    h.join().unwrap().unwrap();
+}
+
+struct Huge;
+impl Embedder for Huge {
+    fn model_id(&self) -> &str {
+        "huge"
+    }
+    fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
+        Ok(texts.iter().map(|_| vec![0.123_456_79; 40_000]).collect())
+    }
+}
+
+#[test]
+fn server_should_not_let_a_client_that_never_reads_block_idle_exit() {
+    let d = dir();
+    let sock = d.path().join("w.sock");
+    let limits = server::Limits { read_timeout: Duration::from_secs(60), write_timeout: Duration::from_millis(300), max_connections: 4 };
+    let h = run_serve(&sock, Arc::new(Huge), Some(Duration::from_millis(800)), limits);
+    let mut raw = std::os::unix::net::UnixStream::connect(&sock).unwrap();
+    let req = Request { v: VERSION, body: Body::Embed { texts: vec!["x".into(); 64] } };
+    protocol::write_frame(&mut raw, &serde_json::to_vec(&req).unwrap()).unwrap();
+    // never read the ~25 MB response; the daemon must give up on the write and then idle out.
+    let t = Instant::now();
+    while !h.is_finished() && t.elapsed() < Duration::from_secs(20) {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(h.is_finished(), "daemon pinned by a non-reading client");
+    drop(raw);
+    h.join().unwrap().unwrap();
+}
+
+#[test]
+fn accept_errors_should_be_retried_only_when_transient() {
+    use std::io::{Error, ErrorKind};
+    assert!(server::is_transient_accept_error(&Error::from_raw_os_error(24)), "EMFILE");
+    assert!(server::is_transient_accept_error(&Error::from(ErrorKind::ConnectionAborted)));
+    assert!(!server::is_transient_accept_error(&Error::from(ErrorKind::PermissionDenied)));
+}
+
+#[test]
+fn clear_stale_socket_should_only_remove_an_unused_socket_we_own() {
+    use std::os::unix::fs::MetadataExt;
+    let d = dir();
+    let uid = std::fs::metadata(d.path()).unwrap().uid();
+    let clear = |p: &std::path::Path| server::Listener::clear_stale_socket(p, uid);
+
+    assert!(clear(&d.path().join("absent")).is_ok());
+
+    let file = d.path().join("precious");
+    std::fs::write(&file, "data").unwrap();
+    assert!(clear(&file).is_err());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
+
+    let link = d.path().join("link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(clear(&link).is_err());
+    assert!(link.symlink_metadata().is_ok());
+
+    let sock = d.path().join("s.sock");
+    let live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    assert!(clear(&sock).unwrap_err().to_string().contains("in use"));
+    assert!(clear_as_other(&sock, uid).is_err());
+    drop(live); // the socket file stays behind with nobody listening: stale
+    assert!(clear_as_other(&sock, uid).unwrap_err().to_string().contains("another user"));
+    assert!(clear(&sock).is_ok());
+    assert!(!sock.exists());
+}
+
+fn clear_as_other(p: &std::path::Path, uid: u32) -> Result<()> {
+    server::Listener::clear_stale_socket(p, uid.wrapping_add(1))
+}
+
+#[test]
+fn bind_unix_should_publish_a_0600_socket_without_leaving_staging_dirs_in_a_permissive_parent() {
+    let d = dir();
+    let parent = d.path().join("open");
+    std::fs::create_dir(&parent).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let sock = parent.join("b.sock");
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let _l = server::Listener::bind_unix(&sock).unwrap();
+    assert_eq!(std::fs::metadata(&sock).unwrap().permissions().mode() & 0o777, 0o600);
+    let names: Vec<_> = std::fs::read_dir(&parent).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(names, ["b.sock"]);
+    assert!(std::os::unix::net::UnixStream::connect(&sock).is_ok());
+}
