@@ -9,7 +9,7 @@ pub mod docs;
 pub mod embed;
 pub mod query;
 
-pub use db::{Entry, Hit, Index, IndexStats};
+pub use db::{Entry, Hit, Index, IndexStats, Kind};
 
 #[cfg(test)]
 mod tests;

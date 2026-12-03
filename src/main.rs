@@ -11,7 +11,7 @@ use jirasync::adapters::store::{Store, default_state_root};
 use jirasync::app::Engine;
 use jirasync::config::{BackendKind, Config};
 use jirasync::ports::Backend;
-use jirasync::search::Index;
+use jirasync::search::{Index, Kind};
 use jirasync::search::embed::Embedder;
 
 #[derive(Parser)]
@@ -68,6 +68,9 @@ enum Cmd {
         /// BM25 only, even when vectors are indexed
         #[arg(long)]
         no_embed: bool,
+        /// Restrict to tickets, doc chunks, or both (each ranked on its own, then interleaved 2 tickets : 1 doc)
+        #[arg(long, default_value = "all", value_parser = ["issue", "doc", "all"])]
+        kind: String,
     },
     /// Write allowlisted local edits (and new issue files) back to Jira
     Push {
@@ -180,9 +183,10 @@ async fn real_main() -> Result<ExitCode> {
     let store = Store::new(&cfg.output_dir, &default_state_root());
     let cmd = match cli.cmd {
         Cmd::Index { docs, no_embed } => return index_cmd(&cfg, &store, &docs, no_embed),
-        Cmd::Search { query, limit, json, no_embed } => return search_cmd(&cfg, &store, &query, limit, json, no_embed),
+        Cmd::Search { query, limit, json, no_embed, kind } => return search_cmd(&cfg, &store, &query, limit, json, no_embed, &kind),
         other => other,
     };
+    cfg.require_mappings()?;
     let read_only = std::env::var_os("JIRASYNC_READ_ONLY").is_some_and(|v| !v.is_empty() && v != "0");
     match cfg.backend {
         BackendKind::Acli => {
@@ -230,14 +234,14 @@ fn index_cmd(cfg: &Config, store: &Store, docs: &[PathBuf], no_embed: bool) -> R
     Ok(ExitCode::SUCCESS)
 }
 
-fn search_cmd(cfg: &Config, store: &Store, query: &str, limit: usize, json: bool, no_embed: bool) -> Result<ExitCode> {
+fn search_cmd(cfg: &Config, store: &Store, query: &str, limit: usize, json: bool, no_embed: bool, kind: &str) -> Result<ExitCode> {
     let ix = open_index(cfg, store)?;
     if ix.count()? == 0 {
         bail!("search index is empty; run `jirasync index` first");
     }
     let text = if query == "-" { std::io::read_to_string(std::io::stdin())? } else { query.to_string() };
     let emb = if no_embed || !ix.has_vectors() { None } else { embedder()? };
-    let hits = ix.search(&text, limit, emb.as_deref())?;
+    let hits = ix.search_kind(&text, limit, Kind::parse(kind).context("bad --kind")?, emb.as_deref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
     } else if hits.is_empty() {

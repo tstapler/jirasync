@@ -4,7 +4,7 @@ use anyhow::Result;
 use serde_json::json;
 
 use super::embed::Embedder;
-use super::Index;
+use super::{Index, Kind};
 
 fn issue(key: &str, summary: &str, desc: &str, parent: Option<(&str, &str)>) -> serde_json::Value {
     let mut f = json!({"summary": summary, "status": {"name": "To Do"}, "labels": ["nop"],
@@ -147,4 +147,44 @@ fn hybrid_search_should_fuse_both_rankings() {
     let hits = ix.search("image signing", 4, Some(&Fake)).unwrap();
     assert_eq!(hits[0].key_or_path, "CAP-2");
     assert!(hits[0].score > hits[1].score);
+}
+
+#[test]
+fn search_should_rank_per_kind_so_doc_chunks_do_not_outrank_tickets() {
+    let d = tempfile::tempdir().unwrap();
+    write(d.path(), &issue("CAP-1", "Failover reservations", "cleanup", None));
+    write(d.path(), &issue("CAP-2", "Failover reservations audit", "audit", None));
+    write(d.path(), &issue("CAP-3", "Failover reservations review", "review", None));
+    let docs = tempfile::tempdir().unwrap();
+    let dense = "failover reservations ".repeat(40);
+    std::fs::write(docs.path().join("plan.md"), format!("# Failover reservations\n{dense}\n# Other\n{dense}\n")).unwrap();
+    let mut ix = Index::in_memory(None).unwrap();
+    ix.index_issues(d.path()).unwrap();
+    ix.index_docs(docs.path()).unwrap();
+
+    let kinds = |k| ix.search_kind("failover reservations", 10, k, None).unwrap().into_iter().map(|h| h.kind).collect::<Vec<_>>();
+    assert_eq!(kinds(Kind::Issue), ["issue"; 3]);
+    assert_eq!(kinds(Kind::Doc), ["doc"; 2]);
+    // Two tickets per doc chunk, tickets first, even though the doc text is far denser in the query terms.
+    assert_eq!(kinds(Kind::All), ["issue", "issue", "doc", "issue", "doc"]);
+}
+
+#[test]
+fn search_should_fall_back_to_summary_epic_and_labels_for_empty_description() {
+    let d = tempfile::tempdir().unwrap();
+    let mut v = issue("CAP-7", "Blue green rollouts", "", Some(("CAP-1", "Deployment safety")));
+    v["fields"]["description"] = serde_json::Value::Null;
+    v["fields"]["comment"] = serde_json::Value::Null;
+    write(d.path(), &v);
+    let mut ix = Index::in_memory(None).unwrap();
+    ix.index_issues(d.path()).unwrap();
+    let h = &ix.search("blue green", 3, None).unwrap()[0];
+    assert_eq!(h.snippet, "Blue green rollouts | CAP-1: Deployment safety | labels: nop");
+}
+
+#[test]
+fn index_should_not_need_mappings_in_config() {
+    // `index`/`search` take only `output_dir`/`site`; see config tests for the parse-level guarantee.
+    let c = crate::config::Config::parse("output_dir: jira\n").unwrap();
+    assert!(c.mappings.is_empty());
 }
