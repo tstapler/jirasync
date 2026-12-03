@@ -10,5 +10,6 @@ pub mod adapters;
 pub mod app;
 pub mod config;
 pub mod domain;
+pub mod embedsrv;
 pub mod ports;
 pub mod search;

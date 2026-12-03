@@ -2,7 +2,7 @@
 
 use anyhow::Result;
 
-pub trait Embedder {
+pub trait Embedder: Send + Sync {
     /// Stable id stored with each vector; vectors from another model are ignored.
     fn model_id(&self) -> &str;
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>>;

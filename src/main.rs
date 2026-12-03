@@ -12,6 +12,9 @@ use jirasync::app::Engine;
 use jirasync::config::{BackendKind, Config};
 use jirasync::ports::Backend;
 use jirasync::search::{Index, Kind};
+use jirasync::embedsrv::{EmbedClient, EmbedPaths, Endpoint, server};
+#[cfg(feature = "embeddings")]
+use jirasync::embedsrv::{ProcessSpawner, auto_embedder};
 use jirasync::search::embed::Embedder;
 
 #[derive(Parser)]
@@ -72,6 +75,11 @@ enum Cmd {
         #[arg(long, default_value = "all", value_parser = ["issue", "doc", "all"])]
         kind: String,
     },
+    /// Manage the local embedding daemon used by hybrid `index`/`search` (auto-started on demand)
+    Embed {
+        #[command(subcommand)]
+        cmd: EmbedCmd,
+    },
     /// Write allowlisted local edits (and new issue files) back to Jira
     Push {
         /// Limit to these issue keys
@@ -83,6 +91,52 @@ enum Cmd {
         #[arg(short, long)]
         yes: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum EmbedCmd {
+    /// Run the daemon in the foreground: load the model once, serve embed requests
+    Serve {
+        /// Unix socket path (default: runtime/state dir, mode 0600)
+        #[arg(long, conflicts_with = "port")]
+        socket: Option<PathBuf>,
+        /// Serve on 127.0.0.1:PORT instead of a unix socket (loopback only)
+        #[arg(long)]
+        port: Option<u16>,
+        /// Exit after this long with no requests: 90s, 15m, 2h; 0 = never
+        #[arg(long, default_value = "15m", value_parser = parse_idle)]
+        idle: Idle,
+    },
+    /// Show whether the daemon is running
+    Status {
+        #[arg(long, conflicts_with = "port")]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Ask the daemon to exit
+    Stop {
+        #[arg(long, conflicts_with = "port")]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        port: Option<u16>,
+    },
+}
+
+/// `None` = never exit on idle.
+#[derive(Clone, Copy)]
+struct Idle(Option<std::time::Duration>);
+
+/// `0` means never; otherwise a number with an `s`, `m`, or `h` suffix.
+fn parse_idle(s: &str) -> Result<Idle, String> {
+    let (num, mult) = match s.chars().last() {
+        Some('s') => (&s[..s.len() - 1], 1),
+        Some('m') => (&s[..s.len() - 1], 60),
+        Some('h') => (&s[..s.len() - 1], 3600),
+        _ => (s, 1),
+    };
+    let n: u64 = num.parse().map_err(|_| format!("bad duration {s:?} (use e.g. 90s, 15m, 2h)"))?;
+    Ok(Idle((n > 0).then(|| std::time::Duration::from_secs(n * mult))))
 }
 
 fn short_hash(s: &str) -> String {
@@ -138,7 +192,7 @@ async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd) -> 
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Index { .. } | Cmd::Search { .. } => unreachable!("handled before backend setup"),
+        Cmd::Index { .. } | Cmd::Search { .. } | Cmd::Embed { .. } => unreachable!("handled before backend setup"),
         Cmd::Push { keys, dry_run, yes } => {
             let plan = engine.plan_push(&keys, &cfg.write_allowlist, cfg.default_project.as_deref()).await?;
             print!("{}", plan.render());
@@ -179,6 +233,9 @@ async fn main() -> ExitCode {
 
 async fn real_main() -> Result<ExitCode> {
     let cli = Cli::parse();
+    if let Cmd::Embed { cmd } = cli.cmd {
+        return embed_cmd(cmd).await;
+    }
     let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
     let store = Store::new(&cfg.output_dir, &default_state_root());
     let cmd = match cli.cmd {
@@ -216,19 +273,79 @@ fn open_index(cfg: &Config, store: &Store) -> Result<Index> {
     Index::open(&store.state_dir().join("search.db"), cfg.site.clone())
 }
 
+fn endpoint(paths: &EmbedPaths, port: Option<u16>) -> Endpoint {
+    port.map_or_else(|| Endpoint::Unix(paths.socket.clone()), Endpoint::Tcp)
+}
+
 #[cfg(feature = "embeddings")]
-fn embedder() -> Result<Option<Box<dyn Embedder>>> {
-    Ok(Some(Box::new(jirasync::search::embed::fast::FastEmbedder::new()?)))
+fn start_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(std::env::var("JIRASYNC_EMBED_START_TIMEOUT_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(180))
+}
+
+/// Embedder backed by the local daemon (spawned on demand); `None` plus a one-line warning if it cannot start.
+#[cfg(feature = "embeddings")]
+fn embedder() -> Option<Box<dyn Embedder>> {
+    let paths = EmbedPaths::default_paths();
+    if let Err(e) = paths.prepare() {
+        eprintln!("warning: embedding server unavailable ({e:#}); falling back to BM25-only");
+        return None;
+    }
+    let mut spawner = ProcessSpawner::new(&paths.socket, &paths.log);
+    auto_embedder(&Endpoint::Unix(paths.socket.clone()), &mut spawner, start_timeout(), |w| eprintln!("{w}"))
 }
 
 #[cfg(not(feature = "embeddings"))]
-fn embedder() -> Result<Option<Box<dyn Embedder>>> {
-    Ok(None)
+fn embedder() -> Option<Box<dyn Embedder>> {
+    None
+}
+
+#[cfg(feature = "embeddings")]
+fn load_model() -> Result<std::sync::Arc<dyn Embedder>> {
+    Ok(std::sync::Arc::new(jirasync::search::embed::fast::FastEmbedder::new()?))
+}
+
+#[cfg(not(feature = "embeddings"))]
+fn load_model() -> Result<std::sync::Arc<dyn Embedder>> {
+    bail!("this build has no embedding model; rebuild with `--features embeddings`")
+}
+
+async fn embed_cmd(cmd: EmbedCmd) -> Result<ExitCode> {
+    let paths_for = |socket: Option<PathBuf>| socket.map_or_else(EmbedPaths::default_paths, |s| EmbedPaths::default_paths().with_socket(s));
+    match cmd {
+        EmbedCmd::Serve { socket, port, idle } => {
+            server::run_daemon(&paths_for(socket), port, idle.0, load_model).await?;
+            Ok(ExitCode::SUCCESS)
+        }
+        EmbedCmd::Status { socket, port } => {
+            let paths = paths_for(socket);
+            match EmbedClient::connect(&endpoint(&paths, port)).and_then(|c| c.ping()) {
+                Ok(r) => {
+                    println!("running: model {} pid {} up {}s ({})", r.model.unwrap_or_default(), r.pid.unwrap_or(0), r.uptime_secs.unwrap_or(0), paths.dir.display());
+                    Ok(ExitCode::SUCCESS)
+                }
+                Err(_) => {
+                    println!("not running");
+                    Ok(ExitCode::from(1))
+                }
+            }
+        }
+        EmbedCmd::Stop { socket, port } => {
+            let paths = paths_for(socket);
+            match EmbedClient::connect(&endpoint(&paths, port)) {
+                Ok(c) => {
+                    c.shutdown()?;
+                    println!("stopped");
+                }
+                Err(_) => println!("not running"),
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+    }
 }
 
 fn index_cmd(cfg: &Config, store: &Store, docs: &[PathBuf], no_embed: bool) -> Result<ExitCode> {
     let mut ix = open_index(cfg, store)?;
-    let emb = if no_embed { None } else { embedder()? };
+    let emb = if no_embed { None } else { embedder() };
     let st = ix.index_all(&store.issues_dir(), docs, emb.as_deref())?;
     println!("indexed {} rows: +{} ~{} -{} ={} unchanged, {} embedded", ix.count()?, st.added, st.updated, st.removed, st.unchanged, st.embedded);
     Ok(ExitCode::SUCCESS)
@@ -240,7 +357,7 @@ fn search_cmd(cfg: &Config, store: &Store, query: &str, limit: usize, json: bool
         bail!("search index is empty; run `jirasync index` first");
     }
     let text = if query == "-" { std::io::read_to_string(std::io::stdin())? } else { query.to_string() };
-    let emb = if no_embed || !ix.has_vectors() { None } else { embedder()? };
+    let emb = if no_embed || !ix.has_vectors() { None } else { embedder() };
     let hits = ix.search_kind(&text, limit, Kind::parse(kind).context("bad --kind")?, emb.as_deref())?;
     if json {
         println!("{}", serde_json::to_string_pretty(&hits)?);
