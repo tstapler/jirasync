@@ -71,6 +71,20 @@ pub struct Classification {
     pub merge: Option<MergeResult>,
 }
 
+/// Raw fields that change without a user edit (customfield_10000 is Jira Cloud's
+/// "Development" summary, rewritten on every fetch); ignored for change detection.
+const VOLATILE_FIELDS: [&str; 1] = ["customfield_10000"];
+
+fn stable(raw: &Value) -> Value {
+    let mut v = raw.clone();
+    if let Some(f) = v.get_mut("fields").and_then(Value::as_object_mut) {
+        for k in VOLATILE_FIELDS {
+            f.remove(k);
+        }
+    }
+    v
+}
+
 /// `base`/`local`/`remote` are raw issues. "Local changed" looks only at editable
 /// fields; "remote changed" compares the whole raw snapshot so read-only updates
 /// (comments, timestamps) still refresh the mirror.
@@ -95,7 +109,7 @@ pub fn classify(base: Option<&Value>, local: Option<&Value>, remote: &Value) -> 
     let base_f = extract(base);
     let local_f = local.map_or_else(|| base_f.clone(), extract);
     let local_changed = local_f != base_f;
-    let remote_changed = remote != base;
+    let remote_changed = stable(remote) != stable(base);
     match (local_changed, remote_changed) {
         (false, false) => done(Outcome::UpToDate),
         (false, true) => done(Outcome::FastForward),
@@ -143,6 +157,15 @@ mod tests {
         let b = issue("a", &[], "x");
         let r = issue("a", &[], "y");
         assert_eq!(classify(Some(&b), Some(&b), &r).outcome, Outcome::FastForward);
+    }
+
+    #[test]
+    fn classify_should_ignore_volatile_development_field() {
+        let mut b = issue("a", &[], "x");
+        b["fields"]["customfield_10000"] = json!("{\"n\":1}");
+        let mut r = b.clone();
+        r["fields"]["customfield_10000"] = json!("{\"n\":2}");
+        assert_eq!(classify(Some(&b), Some(&b), &r).outcome, Outcome::UpToDate);
     }
 
     #[test]
