@@ -136,7 +136,8 @@ fn parse_idle(s: &str) -> Result<Idle, String> {
         _ => (s, 1),
     };
     let n: u64 = num.parse().map_err(|_| format!("bad duration {s:?} (use e.g. 90s, 15m, 2h)"))?;
-    Ok(Idle((n > 0).then(|| std::time::Duration::from_secs(n * mult))))
+    let secs = n.checked_mul(mult).ok_or_else(|| format!("duration {s:?} is too large"))?;
+    Ok(Idle((secs > 0).then(|| std::time::Duration::from_secs(secs))))
 }
 
 fn short_hash(s: &str) -> String {
@@ -351,25 +352,48 @@ fn index_cmd(cfg: &Config, store: &Store, docs: &[PathBuf], no_embed: bool) -> R
     Ok(ExitCode::SUCCESS)
 }
 
+fn render_hits(out: &mut impl Write, hits: &[jirasync::search::Hit], json: bool) -> std::io::Result<()> {
+    if json {
+        return writeln!(out, "{}", serde_json::to_string_pretty(hits).map_err(std::io::Error::other)?);
+    }
+    if hits.is_empty() {
+        writeln!(out, "no matches")?;
+    }
+    for (i, h) in hits.iter().enumerate() {
+        let meta = [h.status.as_deref(), h.epic.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" | ");
+        writeln!(out, "{:>2}. [{}] {} {}  ({:.3}){}", i + 1, h.kind, h.key_or_path, h.title, h.score, if meta.is_empty() { String::new() } else { format!("  {meta}") })?;
+        writeln!(out, "      {}", h.snippet)?;
+    }
+    Ok(())
+}
+
 fn search_cmd(cfg: &Config, store: &Store, query: &str, limit: usize, json: bool, no_embed: bool, kind: &str) -> Result<ExitCode> {
     let ix = open_index(cfg, store)?;
     if ix.count()? == 0 {
         bail!("search index is empty; run `jirasync index` first");
     }
     let text = if query == "-" { std::io::read_to_string(std::io::stdin())? } else { query.to_string() };
-    let emb = if no_embed || !ix.has_vectors() { None } else { embedder() };
+    let emb = if no_embed || !ix.has_vectors_for(jirasync::search::embed::MODEL_ID) { None } else { embedder() };
     let hits = ix.search_kind(&text, limit, Kind::parse(kind).context("bad --kind")?, emb.as_deref())?;
-    if json {
-        println!("{}", serde_json::to_string_pretty(&hits)?);
-    } else if hits.is_empty() {
-        println!("no matches");
-    }
-    if !json {
-        for (i, h) in hits.iter().enumerate() {
-            let meta = [h.status.as_deref(), h.epic.as_deref()].into_iter().flatten().collect::<Vec<_>>().join(" | ");
-            println!("{:>2}. [{}] {} {}  ({:.3}){}", i + 1, h.kind, h.key_or_path, h.title, h.score, if meta.is_empty() { String::new() } else { format!("  {meta}") });
-            println!("      {}", h.snippet);
-        }
+    match render_hits(&mut std::io::stdout().lock(), &hits, json) {
+        // `search | head` closes the pipe early; that is not an error.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        other => other?,
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_idle;
+
+    #[test]
+    fn parse_idle_should_handle_units_zero_and_overflow() {
+        assert_eq!(parse_idle("90s").unwrap().0, Some(std::time::Duration::from_secs(90)));
+        assert_eq!(parse_idle("15m").unwrap().0, Some(std::time::Duration::from_secs(900)));
+        assert_eq!(parse_idle("2h").unwrap().0, Some(std::time::Duration::from_secs(7200)));
+        assert_eq!(parse_idle("0").unwrap().0, None);
+        assert!(parse_idle("99999999999999999h").is_err());
+        assert!(parse_idle("abc").is_err());
+    }
 }

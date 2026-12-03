@@ -115,7 +115,11 @@ pub struct Hit {
     pub kind: String,
     pub key_or_path: String,
     pub title: String,
+    /// Ordering score: raw per-kind score for `--kind issue|doc`; for `--kind all` a rank-based fused score
+    /// (`1/(60+position)`) so the list is monotone. Not comparable across queries.
     pub score: f64,
+    /// Raw BM25 (or hybrid) score within this hit's own kind.
+    pub kind_score: f64,
     pub status: Option<String>,
     pub epic: Option<String>,
     pub snippet: String,
@@ -140,7 +144,7 @@ impl Index {
     }
 
     fn init(conn: Connection, site: Option<String>) -> Result<Self> {
-        conn.execute_batch("CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);")?;
+        conn.execute_batch("PRAGMA case_sensitive_like=ON; CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);")?;
         let ver: Option<String> = conn.query_row("SELECT v FROM meta WHERE k='schema'", [], |r| r.get(0)).ok();
         if ver.as_deref() != Some(SCHEMA_VERSION) {
             conn.execute_batch("DROP TABLE IF EXISTS fts; DROP TABLE IF EXISTS docs; DROP TABLE IF EXISTS vec;")?;
@@ -161,8 +165,9 @@ impl Index {
         let mut st = IndexStats::default();
         let tx = self.conn.transaction()?;
         let existing: HashMap<String, (i64, String)> = {
-            let mut q = tx.prepare("SELECT ref, id, hash FROM docs WHERE kind=?1 AND substr(source,1,length(?2))=?2")?;
-            q.query_map(params![kind, scope], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?))))?.collect::<Result<_, _>>()?
+            // `scope` is a directory (or empty = all): match whole path components, not a raw string prefix.
+            let mut q = tx.prepare("SELECT ref, id, hash FROM docs WHERE kind=?1 AND (?2='' OR source=?2 OR source LIKE ?3 ESCAPE '\\')")?;
+            q.query_map(params![kind, scope, like_under(scope)], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, i64>(1)?, r.get::<_, String>(2)?))))?.collect::<Result<_, _>>()?
         };
         let mut seen = std::collections::HashSet::new();
         for e in entries {
@@ -231,7 +236,10 @@ impl Index {
 
     /// Embed every row lacking a vector for this model; drop vectors from other models.
     pub fn embed_missing(&mut self, emb: &dyn Embedder) -> Result<usize> {
-        self.conn.execute("DELETE FROM vec WHERE model<>?1", [emb.model_id()])?;
+        let other: Option<String> = self.conn.query_row("SELECT model FROM vec WHERE model<>?1 LIMIT 1", [emb.model_id()], |r| r.get(0)).ok();
+        if let Some(m) = other {
+            anyhow::bail!("index holds vectors from model {m:?} but the embedder is {:?}; refusing to mix them (delete search.db to re-embed)", emb.model_id());
+        }
         let todo: Vec<(i64, String)> = {
             let mut q = self.conn.prepare("SELECT id, title, epic, body FROM docs WHERE id NOT IN (SELECT id FROM vec)")?;
             q.query_map([], |r| {
@@ -259,13 +267,17 @@ impl Index {
             st.merge(self.index_docs(d)?);
         }
         if let Some(e) = emb {
-            st.embedded = self.embed_missing(e)?;
+            match self.embed_missing(e) {
+                Ok(n) => st.embedded = n,
+                Err(err) => eprintln!("warning: embeddings skipped ({err:#}); the index is usable BM25-only"),
+            }
         }
         Ok(st)
     }
 
-    pub fn has_vectors(&self) -> bool {
-        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM vec)", [], |r| r.get::<_, bool>(0)).unwrap_or(false)
+    /// True when at least one vector was stored by `model`.
+    pub fn has_vectors_for(&self, model: &str) -> bool {
+        self.conn.query_row("SELECT EXISTS(SELECT 1 FROM vec WHERE model=?1)", [model], |r| r.get::<_, bool>(0)).unwrap_or(false)
     }
 
     pub fn count(&self) -> Result<usize> {
@@ -275,15 +287,15 @@ impl Index {
     fn bm25(&self, m: &str, kind: &str, n: usize) -> Result<Vec<(i64, f64, String)>> {
         let mut q = self.conn.prepare(
             "SELECT fts.rowid, bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0), snippet(fts, 4, '', '', '...', 24) FROM fts JOIN docs ON docs.id = fts.rowid
-             WHERE fts MATCH ?1 AND docs.kind = ?2 ORDER BY bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0) LIMIT ?3",
+             WHERE fts MATCH ?1 AND docs.kind = ?2 ORDER BY bm25(fts, 8.0, 10.0, 3.0, 3.0, 1.0), docs.id LIMIT ?3",
         )?;
         Ok(q.query_map(params![m, kind, n as i64], |r| Ok((r.get(0)?, -r.get::<_, f64>(1)?, r.get(2)?)))?.collect::<Result<_, _>>()?)
     }
 
     fn cosine_rank(&self, qv: &[f32], model: &str, kind: &str, n: usize) -> Result<Vec<(i64, f32)>> {
         let mut q = self.conn.prepare("SELECT vec.id, vec.v FROM vec JOIN docs ON docs.id = vec.id WHERE vec.model=?1 AND docs.kind=?2")?;
-        let mut all: Vec<(i64, f32)> = q.query_map(params![model, kind], |r| Ok((r.get::<_, i64>(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?))))?.map(|x| x.map(|(id, v)| (id, cosine(qv, &v)))).collect::<Result<_, _>>()?;
-        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        let mut all: Vec<(i64, f32)> = q.query_map(params![model, kind], |r| Ok((r.get::<_, i64>(0)?, from_blob(&r.get::<_, Vec<u8>>(1)?))))?.filter(|x| x.as_ref().is_ok_and(|(_, v)| v.len() == qv.len())).map(|x| x.map(|(id, v)| (id, cosine(qv, &v)))).collect::<Result<_, _>>()?;
+        all.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(a.0.cmp(&b.0)));
         all.truncate(n);
         Ok(all)
     }
@@ -313,9 +325,14 @@ impl Index {
         let m = query::to_match(text);
         let n = CANDIDATES.max(limit);
         let qv = match emb {
-            Some(e) if self.conn.query_row("SELECT count(*) FROM vec WHERE model=?1", [e.model_id()], |r| r.get::<_, i64>(0))? > 0 => {
-                Some((e.embed(&[text.chars().take(EMBED_TEXT_MAX).collect()])?.into_iter().next().context("embedder returned nothing")?, e.model_id().to_string()))
-            }
+            Some(e) if self.has_vectors_for(e.model_id()) => match e.embed(&[text.chars().take(EMBED_TEXT_MAX).collect()]).map(|v| v.into_iter().next()) {
+                Ok(Some(v)) => Some((v, e.model_id().to_string())),
+                Ok(None) => None,
+                Err(err) => {
+                    eprintln!("warning: embedding the query failed ({err:#}); showing BM25-only results");
+                    None
+                }
+            },
             _ => None,
         };
         let qv_ref = qv.as_ref().map(|(v, m)| (v.as_slice(), m.as_str()));
@@ -330,7 +347,18 @@ impl Index {
             1 => lists.remove(0),
             _ => interleave(&lists[0], &lists[1], DOC_EVERY),
         };
-        merged.into_iter().take(limit).map(|(id, score)| self.hit(id, score, snippets.get(&id))).collect()
+        merged
+            .into_iter()
+            .take(limit)
+            .enumerate()
+            .map(|(pos, (id, score))| {
+                let mut h = self.hit(id, score, snippets.get(&id))?;
+                if kind == Kind::All {
+                    h.score = 1.0 / (RRF_K + pos as f64 + 1.0);
+                }
+                Ok(h)
+            })
+            .collect()
     }
 
     fn hit(&self, id: i64, score: f64, snippet: Option<&String>) -> Result<Hit> {
@@ -342,7 +370,7 @@ impl Index {
         let snippet = snippet.filter(|s| !s.trim().is_empty()).cloned().unwrap_or_else(|| fallback_snippet(&title, &epic, &labels, &body)).replace('\n', " ");
         let url = if kind == "issue" { self.site.as_deref().map(|site| format!("{}/browse/{source}", base_url(site))) } else { Some(format!("file://{source}")) };
         let nz = |s: String| (!s.is_empty()).then_some(s);
-        Ok(Hit { kind, key_or_path: source, title, score, status: nz(status), epic: nz(epic), snippet, url })
+        Ok(Hit { kind, key_or_path: source, title, score, kind_score: score, status: nz(status), epic: nz(epic), snippet, url })
     }
 }
 
@@ -369,6 +397,19 @@ fn interleave(primary: &[(i64, f64)], secondary: &[(i64, f64)], every: usize) ->
             return out;
         }
     }
+}
+
+/// LIKE pattern matching paths strictly under `dir` (`%`, `_` and `\` in `dir` are literal).
+fn like_under(dir: &str) -> String {
+    let mut p = String::with_capacity(dir.len() + 2);
+    for c in dir.trim_end_matches('/').chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            p.push('\\');
+        }
+        p.push(c);
+    }
+    p.push_str("/%");
+    p
 }
 
 fn base_url(site: &str) -> String {
