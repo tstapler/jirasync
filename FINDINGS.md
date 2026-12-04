@@ -85,7 +85,41 @@ Confidence labels: VERIFIED (observed against a real site or CLI), INFERRED
   the platform API or acli.
 - Encoded in: `jirasync rank`, `jirasync sprint`.
 
+## 2026-12-03 entries from building the REST backend
+
+### 11. REST pull via `search/jql` (VERIFIED, read-only)
+- `POST /rest/api/3/search/jql` with `fields: ["*all"]` and `nextPageToken` returns
+  full issues in the same raw shape as `GET /issue/{key}?fields=*all`. A real pull of
+  8 issues took one search call; a repeat `pull --full` classified all 8 as up-to-date,
+  so `*all` adds no new volatile fields for that sample.
+- Rank (LexoRank string) was present on every sampled issue; the Sprint custom field
+  id is site-specific, so rank and sprint are detected by value shape. The sample had
+  no sprint data, so sprint detection is fixture-tested only.
+- Encoded in: `bulk_fetch` / `collect_pages` (`src/adapters/rest_payload.rs`, tests with
+  `tests/fixtures/search_jql_page*.json`), `src/domain/index.rs`.
+
+### 12. `auth check` works on the site URL (VERIFIED, read-only)
+- With a correct 192-character token, `GET /rest/api/3/myself` on the site URL
+  returns 200. The gateway fallback (`/_edge/tenant_info` then `api.atlassian.com`) is
+  covered by fake-transport tests only.
+
+### 13. First-pull state key moved when the mirror directory appeared (VERIFIED, fixed)
+- `Store::new` hashed `canonicalize(output_dir)`, falling back to the raw path when the
+  directory did not exist yet. After the first pull created it, the hash changed
+  (symlinked `/tmp`, relative paths), so base snapshots were orphaned and the next pull
+  re-ran first-sync. Seen against a real pull; the first-pull and second-pull state
+  directories differed.
+- Encoded in: `canonical_even_if_missing` and its test in `src/adapters/store.rs`.
+
+### 14. Read-only checks that worked (VERIFIED)
+- `link types` and `components list --project P` and `link list KEY` return data on a
+  real site; `verify-attribution` returns changelog authors with `accountType`.
+
 ## Open items
 - REST link direction (finding 4) is not yet confirmed by a real write.
-- Rank and sprint writes and the full REST pull path are covered by payload and
-  fixture tests only, not by a live write.
+- Rank, sprint, component, link and `apply` writes are covered by payload and
+  fake-backend tests only, not by a live write.
+- `acli ... link delete --id` is run without `--yes` (its help lists no such flag); not
+  exercised live.
+- Sprint field detection and the Agile sprint-add 50-issue cap (from Atlassian docs) are
+  not verified against a live site.
