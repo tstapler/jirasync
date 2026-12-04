@@ -10,7 +10,7 @@ Local-only personal project. Generic: no site, project, or credentials are baked
 
 ```sh
 cargo build --release              # binary: target/release/jirasync
-cargo build --release --features rest   # also compile the Jira Cloud REST v3 backend (stub-level)
+cargo build --release --features rest   # also compile the Jira Cloud REST v3 + Agile backend
 ```
 
 Needs the authenticated [`acli`](https://developer.atlassian.com/cloud/acli/) on `PATH` for the default backend.
@@ -29,7 +29,18 @@ mappings:
     jql: "project = PROJ AND statusCategory != Done"
 ```
 
-`write_allowlist` choices: `summary description labels parent assignee priority status links`.
+`write_allowlist` choices: `summary description labels parent assignee priority status links components`.
+
+Optional keys used by `push` and `apply` (see `jirasync.example.yaml`):
+
+```yaml
+priority_map: {Medium: "P3 - Medium"}     # variant spelling -> canonical; unknown values then refuse
+priorities: ["P1 - Critical"]             # extra canonical values
+allowed_components: [api, web]            # `apply` refuses component values not listed
+allowed_labels: [needs-triage]            # `apply` refuses label values not listed
+```
+
+Behaviors discovered while using real backlogs are logged in [FINDINGS.md](FINDINGS.md).
 
 ## Usage
 
@@ -45,10 +56,70 @@ jirasync push                    # shows the diff, then asks [y/N]
 jirasync push --yes PROJ-12      # apply without prompt, only this issue
 ```
 
+Commands added for grooming (all write commands are a **dry run unless `--yes`**, read the change back after writing, and honor `JIRASYNC_READ_ONLY`):
+
+```sh
+jirasync auth check                                   # token shape + GET /myself (needs --features rest)
+jirasync components list --project PROJ               # REST backend
+jirasync components create --project PROJ api --yes
+jirasync link list PROJ-12                            # read from the issue itself (see "Issue links")
+jirasync link types
+jirasync link create --out PROJ-1 --in PROJ-2 --type Blocks --yes
+jirasync link delete --out PROJ-1 --in PROJ-2 --type Blocks --yes
+jirasync rank PROJ-5 --before PROJ-3 --yes            # Agile API, REST backend
+jirasync sprint list --board 7
+jirasync sprint add 42 PROJ-5 PROJ-6 --yes
+jirasync apply fixes.csv                              # dry run; add --yes to write, --include-done, --replace
+jirasync verify-attribution PROJ-5 PROJ-6 --limit 5   # who changed what (person vs service account)
+```
+
+### Authentication (REST backend)
+
+`jirasync auth check` reads the token from `JIRA_API_TOKEN` or the macOS keychain item `jirasync`
+(account = your email, also used when `JIRA_EMAIL` is unset), validates its shape without ever printing it
+(length, `ATATT` prefix, `=` plus 8 hex digits at the end), then calls `GET /rest/api/3/myself` and prints your
+display name. If the site URL answers 401 it looks up the cloudId at `/_edge/tenant_info` and retries through
+`https://api.atlassian.com/ex/jira/<cloudId>`. `JIRA_SITE` overrides `site` from the config.
+
+**Truncation pitfall:** `security add-generic-password -w` with no value prompts for the secret and silently
+cuts it at 128 characters. An Atlassian API token is 192 characters, so a prompted-in token fails with 401 on
+both URLs. Store it from the clipboard instead, then clear the clipboard:
+
+```sh
+security add-generic-password -s jirasync -a you@example.com -w "$(pbpaste)" -U && pbcopy < /dev/null
+```
+
+`auth check` warns when the length is exactly 128.
+
+### Issue links
+
+`--out A --in B --type T` gives the **`--in`** issue the outward phrase:
+
+| Type | `--out` | `--in` |
+|---|---|---|
+| Duplicate | the issue to keep | the issue to close |
+| Blocks | the blocked issue | the blocker |
+
+`--type` is the link type *name* (`jirasync link types`). In `index.jsonl` and the `links` field, `Blocks:out:A` on
+issue B means B carries the outward phrase toward A (B was the `--in` issue). `acli ... link list` leaves the
+linked-ticket cell blank on the `--out` end, so `link list` here reads `fields.issuelinks` of the issue instead.
+Add `links` to `write_allowlist` to let `push` create and delete links through either backend. Each `link create`
+is read back and fails if the direction came out reversed.
+
+### Batch writer (`apply`)
+
+`fixes.csv` has a `key` column and exactly one of `component`, `labels_add` (`;`-separated), `priority`, `parent`.
+Keys must look like `PROJ-123`; component, label and priority values must be in the config allowlists
+(priorities go through `priority_map`). Per issue: Done issues are skipped unless `--include-done`; an existing
+different component is kept unless `--replace`; 429 and 5xx responses are retried with backoff; every write is
+read back, and a field that did not change is reported as `FAIL`. Results go to `<file>.results.csv`
+(`key,field,value,status,detail`); the exit code is 1 if any row failed. `parent`, `priority` and `components`
+need the REST backend, because `acli` cannot write them.
+
 ### What gets written where
 
 - `<output_dir>/issues/<KEY>.json`: full raw issue (the shape of `acli jira workitem view KEY --fields '*all' --json`).
-- `<output_dir>/index.jsonl`: one normalized row per issue: `key, type, status, summary, assignee, priority, labels, parent, links, created, updated`.
+- `<output_dir>/index.jsonl`: one normalized row per issue: `key, type, status, summary, assignee, priority, labels, components, sprint, rank, parent, links, created, updated` (`sprint` and `rank` are found by value shape in the custom fields, so they need the REST backend's full pull or `acli view --fields '*all'`).
   ```sh
   jq -r 'select(.status=="To Do") | [.key,.summary] | @tsv' jira/index.jsonl
   duckdb -c "select status, count(*) from read_json_auto('jira/index.jsonl') group by 1"
@@ -194,26 +265,29 @@ queries, one corpus: a smoke test, not a benchmark.
 ## Backends
 
 - **`acli` (default)**: shells out to `acli jira workitem search|view|edit|create|transition|link`.
-  Limits (reported as per-issue errors, never silently dropped): acli cannot edit `parent` or `priority`, cannot clear a description, cannot remove issue links.
-- **`rest` (feature `rest`, stub-level)**: Jira Cloud REST v3 (`/rest/api/3/...`, Basic auth with email + API token).
+  Limits (reported as per-issue errors, never silently dropped): acli cannot edit `parent`, `priority` or components, has no rank or sprint commands, and cannot clear a description.
+  Search returns only a few fields, so `pull` fetches each issue with `view` (about 456 issues in 7.5 minutes at 6-way concurrency).
+- **`rest` (feature `rest`)**: Jira Cloud REST v3 and Agile (`/rest/api/3/...`, `/rest/agile/1.0/...`, Basic auth with email + API token).
+  `pull` uses `POST /rest/api/3/search/jql` with `fields: ["*all"]` and page tokens: 100 issues per call instead of one call per issue.
   Token from `JIRA_API_TOKEN` or, on macOS, the keychain item `jirasync` (account = email); email from `JIRA_EMAIL`. The token is wrapped in a redacting type and never logged.
-  Request construction is unit-tested; it has **not** been run against a real site.
+  Request shaping and paging are unit-tested against fixtures; read-only calls were checked against a real site, writes were not (see FINDINGS.md "Open items").
 
-Rate limiting: HTTP 429 (REST) or 429/"rate limit" text from acli triggers exponential backoff (2s base, 60s cap, 6 attempts, honouring `Retry-After`).
+Rate limiting: HTTP 429 (REST) or 429/"rate limit" text from acli triggers exponential backoff (2s base, 60s cap, 6 attempts, honouring `Retry-After`); REST 5xx responses are retried the same way.
 
 ## Development
 
 ```sh
-cargo test                       # 106 tests (111 with --features rest)
+cargo test                       # 173 tests (175 with --features rest)
 cargo clippy --all-targets -- -D warnings   # also with --features embeddings
 ```
 
 Layout (ports and adapters): `src/domain` (pure: fields, merge, index), `src/ports.rs` (`Backend`, `CommandRunner`),
-`src/adapters` (acli, rest, retry, secret, store), `src/search` (FTS5 index, embedder port), `src/embedsrv` (embedding daemon: protocol, server, client, auto-spawn), `src/app.rs` (pull/status/push use-cases), `src/main.rs` (clap + anyhow).
+`src/adapters` (acli, rest, rest_payload, retry, secret, store), `src/search` (FTS5 index, embedder port), `src/embedsrv` (embedding daemon: protocol, server, client, auto-spawn), `src/app.rs` (pull/status/push use-cases), `src/main.rs` (clap + anyhow).
 Planning artifacts: `project_plans/jirasync/`.
 
 ## Known limitations
 
-- Issue-link direction for link creation is unverified against a live write (see report / open questions).
+- REST issue-link direction is inferred from acli naming and not yet confirmed by a live write; `link create` reads back and fails on a reversed link. `acli link delete` is run without `--yes` because its help lists no such flag (unverified).
+- Rank, sprint and component writes are covered by payload and fake-backend tests only.
 - Issues that leave a mapping's JQL (e.g. become Done) are not removed from the mirror.
 - Description conflicts are compared structurally (ADF), not merged by text.

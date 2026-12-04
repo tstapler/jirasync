@@ -86,3 +86,56 @@ fn embed_serve_should_explain_when_the_build_has_no_model() {
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("--features embeddings"));
 }
+
+// ---- write commands: dry-run defaults and offline validation (the acli binary is never invoked)
+
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[test]
+fn write_commands_should_dry_run_by_default_without_touching_jira() {
+    let (w, s) = setup();
+    let o = run(w.path(), s.path(), &["link", "create", "--out", "PROJ-1", "--in", "PROJ-2", "--type", "Blocks"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(out(&o).contains("[dry-run] would create link Blocks --out PROJ-1 --in PROJ-2"), "{}", out(&o));
+    let o = run(w.path(), s.path(), &["rank", "PROJ-1", "--before", "PROJ-2"]);
+    assert!(out(&o).contains("[dry-run] would rank PROJ-1 before PROJ-2"), "{}", out(&o));
+    let o = run(w.path(), s.path(), &["sprint", "add", "5", "PROJ-1", "PROJ-2"]);
+    assert!(out(&o).contains("[dry-run] would add 2 issue(s) to sprint 5"), "{}", out(&o));
+}
+
+#[test]
+fn write_commands_should_reject_invalid_keys_and_conflicting_flags() {
+    let (w, s) = setup();
+    let o = run(w.path(), s.path(), &["link", "create", "--out", "../x", "--in", "PROJ-2", "--type", "Blocks"]);
+    assert!(!o.status.success() && stderr(&o).contains("invalid issue key"), "{}", stderr(&o));
+    assert!(!run(w.path(), s.path(), &["rank", "PROJ-1"]).status.success());
+    assert!(!run(w.path(), s.path(), &["rank", "PROJ-1", "--before", "PROJ-2", "--after", "PROJ-3"]).status.success());
+    assert!(!run(w.path(), s.path(), &["components", "create", "--project", "PROJ", "x", "--yes", "--dry-run"]).status.success());
+}
+
+#[test]
+fn apply_should_fail_invalid_rows_offline_and_write_a_results_csv() {
+    let (w, s) = setup();
+    let csv = w.path().join("batch.csv");
+    std::fs::write(&csv, "key,component\n../x-1,api\nPROJ-1,not-configured\n").unwrap();
+    let o = run(w.path(), s.path(), &["apply", "batch.csv"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let results = std::fs::read_to_string(w.path().join("batch.results.csv")).unwrap();
+    assert!(results.starts_with("key,field,value,status,detail\n"), "{results}");
+    assert_eq!(results.matches(",FAIL,").count(), 2, "{results}");
+    assert!(out(&o).contains("2 FAILED"), "{}", out(&o));
+}
+
+#[test]
+fn apply_should_reject_bad_headers_and_honor_read_only() {
+    let (w, s) = setup();
+    std::fs::write(w.path().join("bad.csv"), "key,color\nPROJ-1,red\n").unwrap();
+    let o = run(w.path(), s.path(), &["apply", "bad.csv"]);
+    assert!(!o.status.success() && stderr(&o).contains("header must be"), "{}", stderr(&o));
+    std::fs::write(w.path().join("ok.csv"), "key,priority\nPROJ-1,Medium\n").unwrap();
+    let o = bin().current_dir(w.path()).env("XDG_STATE_HOME", s.path()).env("JIRASYNC_READ_ONLY", "1").args(["apply", "ok.csv", "--yes"]).output().unwrap();
+    assert!(!o.status.success() && stderr(&o).contains("JIRASYNC_READ_ONLY"), "{}", stderr(&o));
+    assert!(!w.path().join("ok.results.csv").exists());
+}
