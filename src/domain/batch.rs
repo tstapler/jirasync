@@ -55,7 +55,7 @@ pub fn parse_csv(text: &str) -> Result<Vec<Vec<String>>, String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let (mut rows, mut row, mut cell) = (vec![], vec![], String::new());
     let (mut quoted, mut in_quotes, mut chars) = (false, false, text.chars().peekable());
-    let mut end_row = |row: &mut Vec<String>, cell: &mut String, quoted: &mut bool, rows: &mut Vec<Vec<String>>| {
+    let end_row = |row: &mut Vec<String>, cell: &mut String, quoted: &mut bool, rows: &mut Vec<Vec<String>>| {
         row.push(std::mem::take(cell));
         *quoted = false;
         let r = std::mem::take(row);
