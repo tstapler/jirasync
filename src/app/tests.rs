@@ -496,7 +496,7 @@ async fn apply_should_write_nothing_When_dry_run() {
     e.fake.put("PROJ-1", "one", &[]);
     let r = e.engine().apply_batch(&batch(BatchField::Component, &[("PROJ-1", "api")]), &allowed(), &opts(true)).await;
     assert_eq!(r[0].status, Status::Dry);
-    assert_eq!(r[0].detail, "components: []  ->  [\"api\"]");
+    assert_eq!(r[0].detail, "components: [] -> [\"api\"]");
     assert!(e.fake.updates.borrow().is_empty());
 }
 
