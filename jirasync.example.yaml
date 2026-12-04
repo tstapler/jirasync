@@ -6,9 +6,19 @@ concurrency: 6                   # bounded parallel fetches
 default_project: PROJ            # used by `push` when a new issue file has no fields.project.key
 
 # Fields `push` is allowed to write. Anything else edited locally is reported and skipped.
-# Choices: summary, description, labels, parent, assignee, priority, status, links
+# Choices: summary, description, labels, parent, assignee, priority, status, links, components
 write_allowlist: [summary, description, labels]
 
 mappings:
   - name: open-backlog
     jql: "project = PROJ AND statusCategory != Done"
+
+# Priority spelling normalization, applied by `push` and `apply`. Once either key is set,
+# priorities outside the map keys and canonical values are refused.
+# priority_map:
+#   Medium: "P3 - Medium"
+# priorities: ["P1 - Critical", "P2 - High", "P3 - Medium"]
+
+# Allowlists `jirasync apply` checks every CSV value against (empty = refuse that column).
+# allowed_components: [api, web]
+# allowed_labels: [needs-triage]

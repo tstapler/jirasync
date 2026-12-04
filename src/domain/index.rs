@@ -30,6 +30,11 @@ fn custom_fields(f: &Value) -> impl Iterator<Item = &Value> {
     f.as_object().into_iter().flatten().filter(|(k, _)| k.starts_with("customfield_")).map(|(_, v)| v)
 }
 
+/// Ids of every sprint the issue is (or was) in, found by the same shape test.
+pub fn sprint_ids(f: &Value) -> Vec<u64> {
+    custom_fields(f).filter_map(Value::as_array).flatten().filter(|s| s["boardId"].is_number() && s["state"].is_string()).filter_map(|s| s["id"].as_u64()).collect()
+}
+
 /// Name of the active sprint, else the most recent one (highest id).
 fn sprint_name(f: &Value) -> Option<String> {
     custom_fields(f)
@@ -41,7 +46,7 @@ fn sprint_name(f: &Value) -> Option<String> {
 }
 
 /// LexoRank looks like `0|i0001z:` (bucket digit, pipe, base-36 body, colon).
-fn rank_value(f: &Value) -> Option<String> {
+pub fn rank_value(f: &Value) -> Option<String> {
     let is_rank = |s: &str| {
         let Some((bucket, rest)) = s.split_once('|') else { return false };
         let Some(body) = rest.split_once(':').map(|(b, _)| b) else { return false };

@@ -7,11 +7,15 @@ use futures::stream::{self, StreamExt};
 use serde_json::{Value, json};
 
 use crate::adapters::store::Store;
+use crate::domain::priority::PriorityPolicy;
 use crate::domain::error::{BackendError, SyncError};
 use crate::domain::fields::{EDITABLE, FieldMap, extract, is_valid_key, render_value, set_field};
 use crate::domain::index::row_from_raw;
 use crate::domain::merge::{FieldConflict, Outcome, classify, merge_fields};
 use crate::ports::{Backend, FieldChange, NewIssue};
+
+pub mod apply;
+pub mod ops;
 
 pub struct Engine<'a, B: Backend> {
     pub backend: &'a B,
@@ -131,6 +135,10 @@ impl<B: Backend> Engine<'_, B> {
 
     /// Fetch everything `jql` matches and classify it, writing nothing.
     pub async fn plan_pull(&self, jql: &str) -> Result<PullReport, SyncError> {
+        if let Some(issues) = self.backend.bulk_fetch(jql).await? {
+            let fetched = issues.into_iter().map(|raw| (raw["key"].as_str().unwrap_or_default().to_string(), Ok(raw))).collect();
+            return Ok(self.plan_many(fetched));
+        }
         let keys = self.backend.search_keys(jql).await?;
         Ok(self.plan_many(self.fetch_many(keys).await))
     }
@@ -255,6 +263,46 @@ impl PushPlan {
     pub fn writable(&self) -> usize {
         self.actions.iter().filter(|a| matches!(a, PushAction::Update { .. } | PushAction::Create { .. })).count()
     }
+    /// Rewrite priority values through `policy`; unknown values turn the action into an error
+    /// so nothing is written for that issue. Changes that normalize to the remote value drop out.
+    pub fn normalize_priority(&mut self, policy: &PriorityPolicy) {
+        for a in &mut self.actions {
+            let mut refusal = None;
+            match a {
+                PushAction::Update { changes, .. } => {
+                    for c in changes.iter_mut().filter(|c| c.field == "priority") {
+                        if let Some(p) = c.to.as_str() {
+                            match policy.normalize(p) {
+                                Ok(n) => c.to = json!(n),
+                                Err(e) => refusal = Some(e),
+                            }
+                        }
+                    }
+                    changes.retain(|c| c.field != "priority" || c.from != c.to);
+                }
+                PushAction::Create { new, .. } => {
+                    if let Some(p) = new.fields.get("priority").and_then(Value::as_str).map(String::from) {
+                        match policy.normalize(&p) {
+                            Ok(n) => {
+                                new.fields.insert("priority".into(), json!(n));
+                            }
+                            Err(e) => refusal = Some(e),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            if let Some(message) = refusal {
+                let subject = match a {
+                    PushAction::Update { key, .. } => key.clone(),
+                    PushAction::Create { file, .. } => file.display().to_string(),
+                    _ => continue,
+                };
+                *a = PushAction::Error { subject, message };
+            }
+        }
+    }
+
     pub fn render(&self) -> String {
         if self.actions.is_empty() {
             return "Nothing to push.\n".into();
