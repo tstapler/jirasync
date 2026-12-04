@@ -35,6 +35,26 @@ pub fn default_state_root() -> PathBuf {
     home.join(".local/state/jirasync")
 }
 
+/// Canonicalize the deepest existing ancestor and re-append the rest, so the state key is the
+/// same before and after the mirror directory is first created (symlinked or relative paths).
+fn canonical_even_if_missing(p: &Path) -> PathBuf {
+    let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().map_or_else(|_| p.to_path_buf(), |c| c.join(p)) };
+    let mut tail = vec![];
+    let mut cur = abs.as_path();
+    loop {
+        if let Ok(c) = fs::canonicalize(cur) {
+            return tail.iter().rev().fold(c, |acc, part| acc.join(part));
+        }
+        match (cur.parent(), cur.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                cur = parent;
+            }
+            _ => return abs,
+        }
+    }
+}
+
 pub struct Store {
     mirror: PathBuf,
     state: PathBuf,
@@ -43,7 +63,7 @@ pub struct Store {
 impl Store {
     /// `state_root/<hash of output dir>` keeps projects with different mirrors apart.
     pub fn new(output_dir: &Path, state_root: &Path) -> Self {
-        let abs = fs::canonicalize(output_dir).unwrap_or_else(|_| output_dir.to_path_buf());
+        let abs = canonical_even_if_missing(output_dir);
         let h = Sha256::digest(abs.to_string_lossy().as_bytes());
         let id: String = h.iter().take(6).map(|b| format!("{b:02x}")).collect();
         Self { mirror: output_dir.to_path_buf(), state: state_root.join(id) }
@@ -163,6 +183,19 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn state_dir_should_not_change_When_the_mirror_dir_is_created_later() {
+        let root = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let out = root.path().join("nested/jira");
+        let before = Store::new(&out, state.path()).state_dir().to_path_buf();
+        std::fs::create_dir_all(&out).unwrap();
+        assert_eq!(Store::new(&out, state.path()).state_dir(), before);
+        // A `..` detour through a real directory resolves to the same key.
+        let detour = root.path().join("nested/../nested/jira");
+        assert_eq!(Store::new(&detour, state.path()).state_dir(), before);
+    }
 
     #[test]
     fn write_atomic_should_leave_no_tmp_file() {

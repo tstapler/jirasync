@@ -9,6 +9,11 @@ use sha2::{Digest, Sha256};
 use jirasync::adapters::acli::AcliBackend;
 use jirasync::adapters::store::{Store, default_state_root};
 use jirasync::app::Engine;
+use jirasync::app::apply::{ApplyOptions, Status, results_csv};
+use jirasync::app::ops;
+use jirasync::domain::batch::parse_batch;
+use jirasync::domain::links::LinkSpec;
+use jirasync::ports::RankPos;
 use jirasync::config::{BackendKind, Config};
 use jirasync::ports::Backend;
 use jirasync::search::{Index, Kind};
@@ -91,6 +96,143 @@ enum Cmd {
         #[arg(short, long)]
         yes: bool,
     },
+    /// Check the API token (shape, then GET /myself) without printing it
+    Auth {
+        #[command(subcommand)]
+        cmd: AuthCmd,
+    },
+    /// List or create project components (REST backend)
+    Components {
+        #[command(subcommand)]
+        cmd: ComponentsCmd,
+    },
+    /// Issue links: list, link types, create, delete. `--in` gets the outward phrase (see README)
+    Link {
+        #[command(subcommand)]
+        cmd: LinkCmd,
+    },
+    /// Move an issue within the board backlog (REST backend, Agile API). Dry run unless --yes
+    Rank {
+        key: String,
+        #[arg(long, conflicts_with = "after", required_unless_present = "after")]
+        before: Option<String>,
+        #[arg(long)]
+        after: Option<String>,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
+    /// Sprint membership (REST backend, Agile API)
+    Sprint {
+        #[command(subcommand)]
+        cmd: SprintCmd,
+    },
+    /// Batch-write one field from a CSV (columns: key + component|labels_add|priority|parent). Dry run unless --yes
+    Apply {
+        file: PathBuf,
+        /// Also write issues whose status category is Done
+        #[arg(long)]
+        include_done: bool,
+        /// Overwrite an existing component instead of skipping the issue
+        #[arg(long)]
+        replace: bool,
+        /// Where to write the results CSV (default: <file>.results.csv)
+        #[arg(long)]
+        results: Option<PathBuf>,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
+    /// Show who made each recent change (service account vs a person) from the changelog
+    VerifyAttribution {
+        keys: Vec<String>,
+        /// Newest N changes per issue
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+}
+
+/// Write commands only change Jira with --yes; otherwise they print what they would do.
+#[derive(clap::Args, Clone, Copy)]
+struct WriteFlags {
+    /// Perform the writes (default is a dry run)
+    #[arg(short, long)]
+    yes: bool,
+    /// Explicit dry run (the default)
+    #[arg(long, conflicts_with = "yes")]
+    dry_run: bool,
+}
+
+impl WriteFlags {
+    fn execute(self) -> bool {
+        self.yes && !self.dry_run
+    }
+}
+
+#[derive(Subcommand)]
+enum AuthCmd {
+    /// Validate the token from JIRA_API_TOKEN or the keychain, then call /myself
+    Check,
+}
+
+#[derive(Subcommand)]
+enum ComponentsCmd {
+    List {
+        #[arg(long)]
+        project: String,
+    },
+    Create {
+        #[arg(long)]
+        project: String,
+        name: String,
+        #[arg(long)]
+        description: Option<String>,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
+}
+
+#[derive(Subcommand)]
+enum LinkCmd {
+    /// Links stored on KEY, read from the issue itself
+    List { key: String },
+    /// Available link type names
+    Types,
+    Create {
+        /// Duplicate: the issue to keep. Blocks: the blocked issue
+        #[arg(long = "out")]
+        out: String,
+        /// Duplicate: the issue to close. Blocks: the blocker (this issue gets the outward phrase)
+        #[arg(long = "in")]
+        inn: String,
+        /// Link type name, e.g. Blocks, Duplicate, Relates
+        #[arg(long = "type")]
+        link_type: String,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
+    Delete {
+        #[arg(long = "out")]
+        out: String,
+        #[arg(long = "in")]
+        inn: String,
+        #[arg(long = "type")]
+        link_type: String,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
+}
+
+#[derive(Subcommand)]
+enum SprintCmd {
+    List {
+        #[arg(long)]
+        board: u64,
+    },
+    Add {
+        sprint_id: u64,
+        keys: Vec<String>,
+        #[command(flatten)]
+        write: WriteFlags,
+    },
 }
 
 #[derive(Subcommand)]
@@ -152,7 +294,7 @@ fn confirm(n: usize) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd) -> Result<ExitCode> {
+async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd, read_only: bool) -> Result<ExitCode> {
     let engine = Engine { backend, store, concurrency: cfg.concurrency };
     match cmd {
         Cmd::Pull { jql, mapping, full, dry_run } => {
@@ -193,9 +335,93 @@ async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd) -> 
             }
             Ok(ExitCode::SUCCESS)
         }
-        Cmd::Index { .. } | Cmd::Search { .. } | Cmd::Embed { .. } => unreachable!("handled before backend setup"),
+        Cmd::Index { .. } | Cmd::Search { .. } | Cmd::Embed { .. } | Cmd::Auth { .. } => unreachable!("handled before backend setup"),
+        Cmd::Components { cmd } => match cmd {
+            ComponentsCmd::List { project } => {
+                for c in backend.list_components(&project).await? {
+                    println!("{}\t{}\t{}", c.id.as_deref().unwrap_or("-"), c.name, c.description.as_deref().unwrap_or(""));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            ComponentsCmd::Create { project, name, description, write } => report(write, read_only, ops::components_create(backend, &project, &name, description.as_deref(), write.execute() && !read_only).await),
+        },
+        Cmd::Link { cmd } => match cmd {
+            LinkCmd::List { key } => {
+                if !jirasync::domain::fields::is_valid_key(&key) {
+                    bail!("invalid issue key {key:?}");
+                }
+                for l in backend.list_links(&key).await? {
+                    println!("{}\t{}\t{}\t{}", l.id.as_deref().unwrap_or("-"), l.link_type, l.direction, l.other);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LinkCmd::Types => {
+                for t in backend.link_types().await? {
+                    println!("{}\t{}\t{}", t.name, t.outward.as_deref().unwrap_or(""), t.inward.as_deref().unwrap_or(""));
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            LinkCmd::Create { out, inn, link_type, write } => report(write, read_only, ops::link_create(backend, &LinkSpec { link_type, out, inn }, write.execute() && !read_only).await),
+            LinkCmd::Delete { out, inn, link_type, write } => report(write, read_only, ops::link_delete(backend, &LinkSpec { link_type, out, inn }, write.execute() && !read_only).await),
+        },
+        Cmd::Rank { key, before, after, write } => {
+            let pos = match (before, after) {
+                (Some(k), _) => RankPos::Before(k),
+                (None, Some(k)) => RankPos::After(k),
+                (None, None) => unreachable!("clap requires --before or --after"),
+            };
+            report(write, read_only, ops::rank(backend, &key, &pos, write.execute() && !read_only).await)
+        }
+        Cmd::Sprint { cmd } => match cmd {
+            SprintCmd::List { board } => {
+                for sp in backend.list_sprints(board).await? {
+                    println!("{}\t{}\t{}", sp.id, sp.state, sp.name);
+                }
+                Ok(ExitCode::SUCCESS)
+            }
+            SprintCmd::Add { sprint_id, keys, write } => report(write, read_only, ops::sprint_add(backend, sprint_id, &keys, write.execute() && !read_only).await),
+        },
+        Cmd::VerifyAttribution { keys, limit } => {
+            if keys.is_empty() {
+                bail!("give at least one issue key");
+            }
+            let mut service = 0;
+            for (key, entries) in ops::attribution(backend, &keys, limit).await? {
+                println!("{key}");
+                for e in &entries {
+                    let flag = if jirasync::domain::changelog::is_service_account(e) { service += 1; "  <-- service account / app" } else { "" };
+                    println!("  {}  {} ({}): {}{flag}", e.created, e.author, e.account_type, e.fields.join(", "));
+                }
+            }
+            if service > 0 {
+                println!("{service} recent change(s) were made by an app/service account, not a person.");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Apply { file, include_done, replace, results, write } => {
+            let execute = write.execute();
+            if execute && read_only {
+                bail!("refusing to write: JIRASYNC_READ_ONLY is set");
+            }
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let input = parse_batch(&text).map_err(|e| anyhow::anyhow!("{}: {e}", file.display()))?;
+            let opts = ApplyOptions { include_done, replace, dry_run: !execute, retry: Default::default() };
+            let res = engine.apply_batch(&input, &cfg.allowed(), &opts).await;
+            let out_path = results.unwrap_or_else(|| file.with_extension("results.csv"));
+            std::fs::write(&out_path, results_csv(&res)).with_context(|| format!("writing {}", out_path.display()))?;
+            let count = |st: Status| res.iter().filter(|r| r.status == st).count();
+            for r in res.iter().filter(|r| r.status != Status::Noop) {
+                println!("{:<5} {:<14} {}", r.status.label(), r.key, r.detail);
+            }
+            println!("{}{} rows: {} ok, {} dry, {} skipped, {} noop, {} FAILED; results in {}", if execute { "" } else { "[dry-run] " }, res.len(), count(Status::Ok), count(Status::Dry), count(Status::Skip), count(Status::Noop), count(Status::Fail), out_path.display());
+            if !execute {
+                println!("Nothing was written. Re-run with --yes to apply; run `jirasync pull` afterwards to refresh the mirror.");
+            }
+            Ok(if count(Status::Fail) > 0 { ExitCode::from(1) } else { ExitCode::SUCCESS })
+        }
         Cmd::Push { keys, dry_run, yes } => {
-            let plan = engine.plan_push(&keys, &cfg.write_allowlist, cfg.default_project.as_deref()).await?;
+            let mut plan = engine.plan_push(&keys, &cfg.write_allowlist, cfg.default_project.as_deref()).await?;
+            plan.normalize_priority(&cfg.priority_policy());
             print!("{}", plan.render());
             let n = plan.writable();
             if dry_run {
@@ -221,6 +447,25 @@ async fn run<B: Backend>(backend: &B, cfg: &Config, store: &Store, cmd: Cmd) -> 
     }
 }
 
+/// Print an operation's lines; errors print as FAIL and give exit code 1.
+fn report(write: WriteFlags, read_only: bool, r: Result<Vec<String>>) -> Result<ExitCode> {
+    match r {
+        Ok(lines) => {
+            lines.iter().for_each(|l| println!("{l}"));
+            if !write.execute() {
+                println!("Nothing was written. Re-run with --yes to apply.");
+            } else if read_only {
+                bail!("refusing to write: JIRASYNC_READ_ONLY is set");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(e) => {
+            eprintln!("FAIL {e:#}");
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     match real_main().await {
@@ -237,19 +482,27 @@ async fn real_main() -> Result<ExitCode> {
     if let Cmd::Embed { cmd } = cli.cmd {
         return embed_cmd(cmd).await;
     }
-    let cfg = Config::load(&cli.config).with_context(|| format!("loading {}", cli.config.display()))?;
+    let cfg = match (Config::load(&cli.config), &cli.cmd) {
+        (Ok(c), _) => c,
+        // `auth check` only needs a site, which JIRA_SITE can supply.
+        (Err(_), Cmd::Auth { .. }) => Config::parse("{}")?,
+        (Err(e), _) => return Err(e).with_context(|| format!("loading {}", cli.config.display())),
+    };
     let store = Store::new(&cfg.output_dir, &default_state_root());
     let cmd = match cli.cmd {
         Cmd::Index { docs, no_embed } => return index_cmd(&cfg, &store, &docs, no_embed),
         Cmd::Search { query, limit, json, no_embed, kind } => return search_cmd(&cfg, &store, &query, limit, json, no_embed, &kind),
+        Cmd::Auth { cmd: AuthCmd::Check } => return auth_check(&cfg).await,
         other => other,
     };
-    cfg.require_mappings()?;
+    if matches!(cmd, Cmd::Pull { .. } | Cmd::Status { .. } | Cmd::Push { .. }) {
+        cfg.require_mappings()?;
+    }
     let read_only = std::env::var_os("JIRASYNC_READ_ONLY").is_some_and(|v| !v.is_empty() && v != "0");
     match cfg.backend {
         BackendKind::Acli => {
             let backend = AcliBackend::new(read_only, store.state_dir().join("scratch"));
-            run(&backend, &cfg, &store, cmd).await
+            run(&backend, &cfg, &store, cmd, read_only).await
         }
         BackendKind::Rest => rest(&cfg, &store, cmd, read_only).await,
     }
@@ -258,11 +511,48 @@ async fn real_main() -> Result<ExitCode> {
 #[cfg(feature = "rest")]
 async fn rest(cfg: &Config, store: &Store, cmd: Cmd, read_only: bool) -> Result<ExitCode> {
     use jirasync::adapters::{rest::RestBackend, secret::load_token};
-    let site = cfg.site.as_deref().context("config: `site` is required for backend: rest")?;
-    let email = std::env::var("JIRA_EMAIL").context("set JIRA_EMAIL for backend: rest")?;
+    let (site, email) = (site(cfg)?, email()?);
     let token = load_token(&email)?;
-    let backend = RestBackend::new(site, email, token, read_only);
-    run(&backend, cfg, store, cmd).await
+    let backend = RestBackend::new(&site, email, token, read_only);
+    run(&backend, cfg, store, cmd, read_only).await
+}
+
+/// `JIRA_SITE` overrides the config's `site` (handy for one-off runs without editing the file).
+#[cfg(feature = "rest")]
+fn site(cfg: &Config) -> Result<String> {
+    std::env::var("JIRA_SITE").ok().filter(|s| !s.is_empty()).or_else(|| cfg.site.clone()).context("set `site` in the config or JIRA_SITE")
+}
+
+#[cfg(feature = "rest")]
+fn email() -> Result<String> {
+    std::env::var("JIRA_EMAIL").ok().filter(|s| !s.is_empty()).or_else(jirasync::adapters::secret::keychain_account).context("set JIRA_EMAIL (or store the keychain item `jirasync` with the email as its account)")
+}
+
+#[cfg(feature = "rest")]
+async fn auth_check(cfg: &Config) -> Result<ExitCode> {
+    use jirasync::adapters::{rest::RestBackend, secret::load_token};
+    use jirasync::domain::token::TokenShape;
+    let (site, email) = (site(cfg)?, email()?);
+    let token = load_token(&email)?;
+    let shape = TokenShape::of(token.expose());
+    println!("token: {}", shape.summary());
+    let backend = RestBackend::new(&site, email, token, true);
+    match jirasync::auth::check(&backend, &site, &shape).await {
+        Ok(r) => {
+            r.warnings.iter().for_each(|w| eprintln!("warning: {w}"));
+            println!("ok: authenticated as {} via the {} route", r.display_name, r.route);
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(msg) => {
+            eprintln!("FAIL {msg}");
+            Ok(ExitCode::from(1))
+        }
+    }
+}
+
+#[cfg(not(feature = "rest"))]
+async fn auth_check(_: &Config) -> Result<ExitCode> {
+    bail!("`auth check` requires building with `--features rest`")
 }
 
 #[cfg(not(feature = "rest"))]

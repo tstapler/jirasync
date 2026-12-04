@@ -1,4 +1,4 @@
-//! Retry with exponential backoff for rate-limited (429) calls.
+//! Retry with exponential backoff for rate-limited (429) and transient (5xx) calls.
 
 use std::future::Future;
 use std::time::Duration;
@@ -25,7 +25,7 @@ impl RetryPolicy {
     }
 }
 
-/// Only `RateLimited` is retried; every other error is returned immediately.
+/// Only `RateLimited` and `Transient` are retried; every other error is returned immediately.
 pub async fn with_retry<T, F, Fut>(policy: RetryPolicy, mut op: F) -> Result<T, BackendError>
 where
     F: FnMut() -> Fut,
@@ -36,6 +36,10 @@ where
         match op().await {
             Err(BackendError::RateLimited(hint)) if attempt + 1 < policy.max_attempts => {
                 tokio::time::sleep(policy.delay(attempt, hint)).await;
+                attempt += 1;
+            }
+            Err(BackendError::Transient(_)) if attempt + 1 < policy.max_attempts => {
+                tokio::time::sleep(policy.delay(attempt, None)).await;
                 attempt += 1;
             }
             other => return other,
@@ -75,6 +79,18 @@ mod tests {
         .await;
         assert!(matches!(r, Err(BackendError::RateLimited(_))));
         assert_eq!(calls.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn with_retry_should_retry_When_server_error_is_transient() {
+        let calls = Cell::new(0);
+        let r = with_retry(fast(), || {
+            calls.set(calls.get() + 1);
+            let n = calls.get();
+            async move { if n < 3 { Err(BackendError::Transient("HTTP 503".into())) } else { Ok(n) } }
+        })
+        .await;
+        assert_eq!(r.unwrap(), 3);
     }
 
     #[tokio::test]

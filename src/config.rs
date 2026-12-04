@@ -2,8 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
+use crate::domain::batch::Allowed;
 use crate::domain::error::SyncError;
 use crate::domain::fields::EDITABLE;
+use crate::domain::priority::PriorityPolicy;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -33,6 +35,18 @@ pub struct Config {
     /// Fields `push` may write. Anything else changed locally is reported and skipped.
     #[serde(default = "d_allow")]
     pub write_allowlist: Vec<String>,
+    /// Variant priority spelling -> canonical (`Medium: "P3 - Medium"`), applied by `push` and `apply`.
+    #[serde(default)]
+    pub priority_map: std::collections::BTreeMap<String, String>,
+    /// Extra canonical priorities that need no mapping. With `priority_map`, unknown values refuse.
+    #[serde(default)]
+    pub priorities: Vec<String>,
+    /// Components `apply` may set (checked per row). Empty means `apply` refuses component rows.
+    #[serde(default)]
+    pub allowed_components: Vec<String>,
+    /// Labels `apply` may add (checked per row). Empty means `apply` refuses label rows.
+    #[serde(default)]
+    pub allowed_labels: Vec<String>,
     /// Project key used when creating an issue file that does not name one.
     pub default_project: Option<String>,
     /// Needed by pull/status/push only; `index` and `search` work without any.
@@ -60,6 +74,14 @@ impl Config {
             return Err(SyncError::Config(format!("write_allowlist: unknown field '{bad}' (allowed: {})", EDITABLE.join(", "))));
         }
         Ok(cfg)
+    }
+
+    pub fn priority_policy(&self) -> PriorityPolicy {
+        PriorityPolicy::new(self.priority_map.clone(), &self.priorities)
+    }
+
+    pub fn allowed(&self) -> Allowed {
+        Allowed { components: self.allowed_components.clone(), labels: self.allowed_labels.clone(), priority: self.priority_policy() }
     }
 
     pub fn require_mappings(&self) -> Result<(), SyncError> {
@@ -97,6 +119,15 @@ mod tests {
     fn parse_should_reject_unknown_allowlist_field_and_unknown_keys() {
         assert!(Config::parse("mappings: [{name: a, jql: x}]\nwrite_allowlist: [bogus]\n").is_err());
         assert!(Config::parse("mappings: [{name: a, jql: x}]\nunknown_key: 1\n").is_err());
+    }
+
+    #[test]
+    fn parse_should_read_priority_map_and_batch_allowlists() {
+        let c = Config::parse("priority_map: {Medium: 'P3 - Medium'}\npriorities: ['P1 - Critical']\nallowed_components: [api]\nallowed_labels: [x]\n").unwrap();
+        assert_eq!(c.priority_policy().normalize("Medium").unwrap(), "P3 - Medium");
+        assert!(c.priority_policy().normalize("Nope").is_err());
+        assert_eq!(c.allowed().components, ["api"]);
+        assert!(Config::parse("site: example.atlassian.net\n").unwrap().priority_policy().normalize("Nope").is_ok());
     }
 
     #[test]

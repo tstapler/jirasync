@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 pub type FieldMap = BTreeMap<String, Value>;
 
-pub const EDITABLE: [&str; 8] = [
+pub const EDITABLE: [&str; 9] = [
     "summary",
     "description",
     "labels",
@@ -18,6 +18,7 @@ pub const EDITABLE: [&str; 8] = [
     "priority",
     "status",
     "links",
+    "components",
 ];
 
 /// `KEY-123` style keys only. Keys become file names, so this also blocks path traversal.
@@ -74,6 +75,10 @@ pub fn extract(raw: &Value) -> FieldMap {
     links.sort();
     links.dedup();
     m.insert("links".into(), json!(links));
+    let mut components: Vec<String> = f["components"].as_array().map(|a| a.iter().filter_map(|c| c["name"].as_str().or_else(|| c.as_str()).map(String::from)).collect()).unwrap_or_default();
+    components.sort();
+    components.dedup();
+    m.insert("components".into(), json!(components));
     m
 }
 
@@ -99,6 +104,10 @@ pub fn set_field(raw: &mut Value, name: &str, v: &Value) {
     match name {
         "summary" | "description" | "labels" => {
             fields.insert(name.into(), v.clone());
+        }
+        "components" => {
+            let objs: Vec<Value> = v.as_array().into_iter().flatten().filter_map(Value::as_str).map(|n| json!({ "name": n })).collect();
+            fields.insert("components".into(), Value::Array(objs));
         }
         "parent" if v.is_null() => {
             fields.remove("parent");
@@ -227,6 +236,16 @@ mod tests {
         assert_eq!(m["links"], json!(["Blocks:out:A-2"]));
         assert_eq!(m["status"], json!("To Do"));
         assert_eq!(m["description"], Value::Null);
+        assert_eq!(m["components"], json!([]));
+    }
+
+    #[test]
+    fn components_should_extract_sorted_names_and_round_trip() {
+        let mut raw = json!({"key":"A-1","fields":{"components":[{"id":"2","name":"b"},{"id":"1","name":"a"}]}});
+        assert_eq!(extract(&raw)["components"], json!(["a", "b"]));
+        set_field(&mut raw, "components", &json!(["z"]));
+        assert_eq!(raw["fields"]["components"], json!([{"name":"z"}]));
+        assert_eq!(extract(&raw)["components"], json!(["z"]));
     }
 
     #[test]

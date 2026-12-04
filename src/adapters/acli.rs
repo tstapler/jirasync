@@ -7,7 +7,8 @@ use serde_json::{Value, json};
 use super::retry::{RetryPolicy, with_retry};
 use crate::domain::error::BackendError;
 use crate::domain::fields::parse_link;
-use crate::ports::{Backend, CmdOutput, CommandRunner, FieldChange, NewIssue};
+use crate::domain::links::{LinkSpec, find_link_id};
+use crate::ports::{Backend, CmdOutput, CommandRunner, FieldChange, LinkType, NewIssue};
 
 pub struct TokioRunner;
 
@@ -108,13 +109,14 @@ pub fn build_invocations(key: &str, changes: &[FieldChange], scratch: &std::path
             "links" => {
                 let (from, to) = (strings(&c.from), strings(&c.to));
                 if from.iter().any(|l| !to.contains(l)) {
-                    return Err(BackendError::Unsupported("removing issue links via acli".into()));
+                    // `AcliBackend::apply_changes` deletes removed links (by id) before calling this.
+                    return Err(BackendError::Unsupported("removing issue links without link ids".into()));
                 }
-                // UNVERIFIED direction mapping: "T:out:K" on this issue => --in this --out K (REST naming).
+                // Verified direction (FINDINGS.md 4): "T:out:K" on this issue => --in this --out K.
                 for l in to.iter().filter(|l| !from.contains(l)) {
                     let (ty, dir, other) = parse_link(l).ok_or_else(|| BackendError::Parse(format!("bad link {l}")))?;
                     let (out, inn) = if dir == "out" { (other, key) } else { (key, other) };
-                    after.push(Invocation { args: args(&["jira", "workitem", "link", "create", "--out", out, "--in", inn, "--type", ty, "--yes"]), files: vec![] });
+                    after.push(Invocation { args: link_create_args(&LinkSpec { link_type: ty.into(), out: out.into(), inn: inn.into() }), files: vec![] });
                 }
             }
             other => return Err(BackendError::Unsupported(format!("writing '{other}' via acli (use the REST backend)"))),
@@ -128,9 +130,33 @@ pub fn build_invocations(key: &str, changes: &[FieldChange], scratch: &std::path
     Ok(out)
 }
 
+pub fn link_create_args(spec: &LinkSpec) -> Vec<String> {
+    args(&["jira", "workitem", "link", "create", "--out", &spec.out, "--in", &spec.inn, "--type", &spec.link_type, "--yes"])
+}
+
+/// `acli ... link type` prints a header, a blank line, then one type name per line.
+pub fn parse_link_types(out: &str) -> Vec<LinkType> {
+    out.lines()
+        .skip_while(|l| !l.trim().is_empty())
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|name| LinkType { name: name.to_string(), inward: None, outward: None })
+        .collect()
+}
+
+/// The change with removals dropped (`from` limited to what stays), leaving only additions.
+fn keep_additions(c: &FieldChange) -> FieldChange {
+    let to = strings(&c.to);
+    let kept: Vec<String> = strings(&c.from).into_iter().filter(|l| to.contains(l)).collect();
+    FieldChange { field: c.field.clone(), from: json!(kept), to: c.to.clone() }
+}
+
 pub fn build_create(new: &NewIssue, scratch: &std::path::Path) -> Result<Invocation, BackendError> {
     if new.fields.get("priority").is_some_and(|p| !p.is_null()) {
         return Err(BackendError::Unsupported("setting priority at create via acli".into()));
+    }
+    if new.fields.get("components").is_some_and(|c| c.as_array().is_some_and(|a| !a.is_empty())) {
+        return Err(BackendError::Unsupported("setting components at create via acli".into()));
     }
     let mut body = json!({
         "projectKey": new.project,
@@ -225,11 +251,40 @@ impl<R: CommandRunner> Backend for AcliBackend<R> {
         if self.read_only {
             return Err(BackendError::ReadOnly);
         }
-        let invs = build_invocations(key, changes, &self.scratch)?;
+        // Validate everything first so a refusal happens before any link is deleted.
+        let kept: Vec<FieldChange> = changes.iter().map(|c| if c.field == "links" { keep_additions(c) } else { c.clone() }).collect();
+        let invs = build_invocations(key, &kept, &self.scratch)?;
+        for c in changes.iter().filter(|c| c.field == "links") {
+            let to = strings(&c.to);
+            for l in strings(&c.from).iter().filter(|l| !to.contains(l)) {
+                let spec = LinkSpec::from_normalized(key, l).ok_or_else(|| BackendError::Parse(format!("bad link {l}")))?;
+                self.delete_link(&spec).await?;
+            }
+        }
         for inv in invs {
             self.run_invocation(inv).await?;
         }
         Ok(())
+    }
+
+    async fn link_types(&self) -> Result<Vec<LinkType>, BackendError> {
+        Ok(parse_link_types(&self.exec(args(&["jira", "workitem", "link", "type"])).await?))
+    }
+
+    async fn create_link(&self, spec: &LinkSpec) -> Result<(), BackendError> {
+        if self.read_only {
+            return Err(BackendError::ReadOnly);
+        }
+        self.exec(link_create_args(spec)).await.map(|_| ())
+    }
+
+    async fn delete_link(&self, spec: &LinkSpec) -> Result<(), BackendError> {
+        if self.read_only {
+            return Err(BackendError::ReadOnly);
+        }
+        let raw = self.get_issue(&spec.inn).await?;
+        let id = find_link_id(&raw, spec).ok_or_else(|| BackendError::Command(format!("no {} link from {} to {} to delete", spec.link_type, spec.out, spec.inn)))?;
+        self.exec(args(&["jira", "workitem", "link", "delete", "--id", &id])).await.map(|_| ())
     }
 
     async fn create_issue(&self, new: &NewIssue) -> Result<String, BackendError> {
@@ -331,5 +386,47 @@ mod tests {
         let b = backend(vec![limited, ok(r#"[{"key":"A-1"},{"key":"A-2"}]"#)], false);
         assert_eq!(b.search_keys("project = A").await.unwrap(), vec!["A-1", "A-2"]);
         assert_eq!(b.runner.calls.borrow().len(), 2);
+    }
+
+    #[test]
+    fn parse_link_types_should_skip_header_and_blank_line() {
+        let t = parse_link_types("\u{2713} Available work item link types:\n\nBlocks\nDuplicate\n");
+        assert_eq!(t.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), ["Blocks", "Duplicate"]);
+    }
+
+    #[test]
+    fn build_create_should_refuse_components_acli_cannot_set() {
+        let mut n = NewIssue { project: "A".into(), issue_type: "Task".into(), fields: Default::default() };
+        n.fields.insert("summary".into(), json!("s"));
+        n.fields.insert("components".into(), json!(["api"]));
+        assert!(matches!(build_create(&n, Path::new("/tmp")), Err(BackendError::Unsupported(_))));
+        n.fields.insert("components".into(), json!([]));
+        assert!(build_create(&n, Path::new("/tmp")).is_ok());
+    }
+
+    #[test]
+    fn build_invocations_should_refuse_components() {
+        let e = build_invocations("A-1", &[ch("components", json!([]), json!(["api"]))], Path::new("/tmp")).unwrap_err();
+        assert!(matches!(e, BackendError::Unsupported(_)));
+    }
+
+    #[tokio::test]
+    async fn apply_changes_should_delete_removed_links_by_id_and_create_added_ones() {
+        let view = r#"{"key":"A-1","fields":{"issuelinks":[{"id":"77","type":{"name":"Blocks"},"outwardIssue":{"key":"A-9"}}]}}"#;
+        let b = backend(vec![ok(view), ok(""), ok("")], false);
+        let c = ch("links", json!(["Blocks:out:A-9"]), json!(["Duplicate:in:A-3"]));
+        b.apply_changes("A-1", &[c]).await.unwrap();
+        let calls = b.runner.calls.borrow();
+        assert_eq!(calls[0], args(&["jira", "workitem", "view", "A-1", "--fields", "*all", "--json"]));
+        assert_eq!(calls[1], args(&["jira", "workitem", "link", "delete", "--id", "77"]));
+        assert_eq!(calls[2], args(&["jira", "workitem", "link", "create", "--out", "A-1", "--in", "A-3", "--type", "Duplicate", "--yes"]));
+    }
+
+    #[tokio::test]
+    async fn delete_link_should_error_When_no_matching_link_exists() {
+        let b = backend(vec![ok(r#"{"key":"A-2","fields":{"issuelinks":[]}}"#)], false);
+        let spec = LinkSpec { link_type: "Blocks".into(), out: "A-1".into(), inn: "A-2".into() };
+        assert!(matches!(b.delete_link(&spec).await, Err(BackendError::Command(_))));
+        assert_eq!(b.runner.calls.borrow().len(), 1);
     }
 }

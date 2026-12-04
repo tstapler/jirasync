@@ -38,9 +38,32 @@ pub fn load_token(email: &str) -> Result<Secret, BackendError> {
     Err(BackendError::Auth("set JIRA_API_TOKEN or add a keychain item (service 'jirasync')".into()))
 }
 
+/// Account name (the email) stored on the keychain item `jirasync`; reads attributes only, never the secret.
+pub fn keychain_account() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = Command::new("security").args(["find-generic-password", "-s", "jirasync"]).output().ok()?;
+    out.status.success().then(|| parse_account(&String::from_utf8_lossy(&out.stdout))).flatten()
+}
+
+/// Pull `"acct"<blob>="value"` out of `security find-generic-password` attribute output.
+pub fn parse_account(attrs: &str) -> Option<String> {
+    let line = attrs.lines().find(|l| l.trim_start().starts_with("\"acct\""))?;
+    let v = line.split_once("=\"")?.1.strip_suffix('"')?;
+    (!v.is_empty()).then(|| v.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_account_should_read_acct_attribute() {
+        let out = "keychain: \"/x/login.keychain-db\"\n    \"acct\"<blob>=\"alice@example.com\"\n    \"svce\"<blob>=\"jirasync\"\n";
+        assert_eq!(parse_account(out).as_deref(), Some("alice@example.com"));
+        assert_eq!(parse_account("    \"acct\"<blob>=<NULL>\n"), None);
+    }
 
     #[test]
     fn debug_should_redact_token() {

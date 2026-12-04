@@ -19,6 +19,8 @@ pub enum BackendError {
     Auth(String),
     #[error("http error: {0}")]
     Http(String),
+    #[error("transient server error: {0}")]
+    Transient(String),
 }
 
 #[derive(Debug, Error)]
