@@ -212,4 +212,32 @@ mod tests {
         assert_eq!(conf.len(), 1);
         assert_eq!(conf[0].field, "summary");
     }
+
+    fn with(raw: Value, field: &str, v: Value) -> Value {
+        let mut raw = raw;
+        raw["fields"][field] = v;
+        raw
+    }
+
+    #[test]
+    fn classify_should_merge_components_and_links_as_independent_fields() {
+        let b = issue("a", &[], "1");
+        let l = with(b.clone(), "components", json!([{"name":"api"}]));
+        let r = with(b.clone(), "issuelinks", json!([{"type":{"name":"Blocks"},"outwardIssue":{"key":"A-2"}}]));
+        let c = classify(Some(&b), Some(&l), &r);
+        assert_eq!(c.outcome, Outcome::Merged);
+        let m = c.merge.unwrap().merged;
+        assert_eq!(m["components"], json!(["api"]));
+        assert_eq!(m["links"], json!(["Blocks:out:A-2"]));
+    }
+
+    #[test]
+    fn classify_should_report_conflict_When_components_edited_on_both_sides() {
+        let b = issue("a", &[], "1");
+        let l = with(b.clone(), "components", json!([{"name":"api"}]));
+        let r = with(b.clone(), "components", json!([{"name":"web"}]));
+        let c = classify(Some(&b), Some(&l), &r);
+        assert_eq!(c.outcome, Outcome::Conflict);
+        assert_eq!(c.merge.unwrap().conflicts[0].field, "components");
+    }
 }
