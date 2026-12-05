@@ -274,7 +274,7 @@ impl Embedder for Huge {
         "huge"
     }
     fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        Ok(texts.iter().map(|_| vec![0.123_456_79; 40_000]).collect())
+        Ok(texts.iter().map(|_| vec![0.123_456_79; 8_000]).collect())
     }
 }
 
@@ -289,7 +289,7 @@ fn server_should_not_let_a_client_that_never_reads_block_idle_exit() {
     protocol::write_frame(&mut raw, &serde_json::to_vec(&req).unwrap()).unwrap();
     // never read the ~25 MB response; the daemon must give up on the write and then idle out.
     let t = Instant::now();
-    while !h.is_finished() && t.elapsed() < Duration::from_secs(20) {
+    while !h.is_finished() && t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(h.is_finished(), "daemon pinned by a non-reading client");

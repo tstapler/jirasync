@@ -76,7 +76,19 @@ impl Listener {
         };
         anyhow::ensure!(meta.file_type().is_socket(), "{} exists and is not a socket; refusing to remove it", path.display());
         anyhow::ensure!(meta.uid() == our_uid, "{} is owned by another user; refusing to remove it", path.display());
-        anyhow::ensure!(std::os::unix::net::UnixStream::connect(path).is_err(), "{} is in use by a running server", path.display());
+        // A just-closed listener can still accept briefly under load (observed on macOS), so give a
+        // dead server a few chances to look dead before calling the socket in use.
+        let mut in_use = true;
+        for attempt in 0..5 {
+            if std::os::unix::net::UnixStream::connect(path).is_err() {
+                in_use = false;
+                break;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        anyhow::ensure!(!in_use, "{} is in use by a running server", path.display());
         std::fs::remove_file(path)?;
         Ok(())
     }
@@ -176,7 +188,8 @@ async fn handle(mut conn: Box<dyn AsyncStream>, st: &Arc<State>, limits: Limits)
         };
         st.touch();
         let (resp, stop) = dispatch(&frame, st).await;
-        let payload = serde_json::to_vec(&resp)?;
+        // Large responses serialize off the async worker so they cannot stall timers and other connections.
+        let payload = tokio::task::spawn_blocking(move || serde_json::to_vec(&resp)).await??;
         if tokio::time::timeout(limits.write_timeout, protocol::write_frame_async(&mut conn, &payload)).await.is_err() {
             return Ok(());
         }
