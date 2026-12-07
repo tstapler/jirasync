@@ -115,19 +115,21 @@ Confidence labels: VERIFIED (observed against a real site or CLI), INFERRED
 - `link types` and `components list --project P` and `link list KEY` return data on a
   real site; `verify-attribution` returns changelog authors with `accountType`.
 
-### 15. Embedding daemon test flakes under CPU load (VERIFIED, 2026-12-04)
+### 15. Embedding daemon test flakes under CPU load (symptoms VERIFIED, causes INFERRED, 2026-12-04)
 - `clear_stale_socket_..._we_own` failed with "is in use by a running server" in about 2 of
   12 full-suite runs under 18 busy loops on macOS: a connect to a just-closed unix listener
   can still succeed briefly. Never reproduced when the test ran alone, and a standalone
   socket probe (3000 iterations, idle and loaded) always got ECONNREFUSED, so the cause is
-  inferred (deferred kernel cleanup), not proven. Fix: the stale check retries the probe a
+  inferred, not proven: either deferred kernel cleanup or a concurrent fork in another test briefly
+  holding the inherited listener fd until exec closes it (untested alternative). Fix: the stale check retries the probe a
   few times (up to about 200 ms) before calling the socket in use.
 - `server_should_not_let_a_client_that_never_reads_block_idle_exit` failed in 2 of 2 loaded
-  full-suite runs: response serialization (a 25 MB JSON in a debug build) ran on the async
-  worker thread and starved the timers past the test's 20 s budget. Fix: serialize in
+  full-suite runs: the likely cause (inferred, not profiled) is response serialization of a
+  very large JSON in a debug build running on the async worker thread and starving the timers
+  past the test's 20 s budget. Fix: serialize in
   `spawn_blocking`; the test uses a smaller (still larger than the socket buffer) payload and
   a 60 s ceiling.
-- After both fixes: 0 failures in 20 full-suite runs under the same load.
+- After both fixes: no failures observed in 20 full-suite runs under the same load (not conclusive at the earlier ~17% rate).
 
 ## Open items
 - REST link direction (finding 4) is not yet confirmed by a real write.
