@@ -287,7 +287,7 @@ fn server_should_not_let_a_client_that_never_reads_block_idle_exit() {
     let mut raw = std::os::unix::net::UnixStream::connect(&sock).unwrap();
     let req = Request { v: VERSION, body: Body::Embed { texts: vec!["x".into(); 64] } };
     protocol::write_frame(&mut raw, &serde_json::to_vec(&req).unwrap()).unwrap();
-    // never read the ~25 MB response; the daemon must give up on the write and then idle out.
+    // never read the multi-MB response; the daemon must give up on the write and then idle out.
     let t = Instant::now();
     while !h.is_finished() && t.elapsed() < Duration::from_secs(60) {
         std::thread::sleep(Duration::from_millis(50));

@@ -78,14 +78,16 @@ impl Listener {
         anyhow::ensure!(meta.uid() == our_uid, "{} is owned by another user; refusing to remove it", path.display());
         // A just-closed listener can still accept briefly under load (observed on macOS), so give a
         // dead server a few chances to look dead before calling the socket in use.
+        const PROBE_ATTEMPTS: u32 = 5;
+        const PROBE_GAP: Duration = Duration::from_millis(50);
         let mut in_use = true;
-        for attempt in 0..5 {
+        for attempt in 0..PROBE_ATTEMPTS {
             if std::os::unix::net::UnixStream::connect(path).is_err() {
                 in_use = false;
                 break;
             }
-            if attempt < 4 {
-                std::thread::sleep(Duration::from_millis(50));
+            if attempt + 1 < PROBE_ATTEMPTS {
+                std::thread::sleep(PROBE_GAP);
             }
         }
         anyhow::ensure!(!in_use, "{} is in use by a running server", path.display());
